@@ -1,0 +1,210 @@
+# mod-sample-db — ProTracker MOD sample database, stage 1
+
+Built from the conversation about a large ProTracker MOD collection:
+extract every embedded sample, deduplicate it, and leave hooks for
+speech transcription (Parakeet / Whisper) and instrument labelling
+(CLAP) on the GPU box.
+
+## What it does
+
+`mod-sample-db.py /path/to/mods --db mods.db --out samples/`
+
+- Parses 31-sample (M.K. etc.) and 15-sample MODs, extracts each
+  sample once, unlooped (one pass through the loop), as 16-bit WAV.
+- Exact duplicates by SHA-256 of the raw sample bytes, with every
+  occurrence recorded (which MOD, which slot, sample name, volume).
+- Near duplicates by the time-normalised waveform fingerprint only,
+  cosine ≥ 0.92 (see "Verified on real MODs" below for why the
+  spectral fingerprint is stored but not used for grouping).
+  `regroup --db mods.db` re-derives the groups from the stored
+  fingerprints without re-scanning, e.g. after a grouping-rule
+  change.
+- SQLite DB, incremental: a MOD whose SHA-256 is already recorded is
+  skipped on re-runs; unchanged samples are never re-extracted.
+- Optional `--transcribe` (faster-whisper large-v3-turbo) and
+  `--classify` (LAION CLAP zero-shot) stages, with model name and
+  score stored per sample. Both are skipped cleanly if their
+  packages aren't installed.
+
+## Verified here (synthetic MODs, no GPU)
+
+3 MODs, 6 unique samples by hash. The vocal sample appeared in 4
+forms — exact, amplified ×2.5 and clipped, attenuated ×0.3, and
+resampled 1.5× longer — and all 4 grouped together:
+
+| pair | spectral | waveform |
+|---|---|---|
+| original vs amplified+clipped | 0.971 | 1.000 |
+| original vs attenuated | 0.833 | 1.000 |
+| original vs resampled 1.5× | 0.198 | 1.000 |
+| original vs different bass | -0.168 | 0.002 |
+| original vs noise | 0.140 | -0.108 |
+
+The resampled row is the point: the spectral fingerprint alone
+would have missed it (0.198), the waveform fingerprint catches it.
+A second run over the same tree scanned 0 new MODs (incremental
+skip works).
+
+## Verified on real MODs (Mod Archive, 20 MODs, 299 samples)
+
+The synthetic test hid a real-data failure. With the original
+either-fingerprint grouping, 78 of the 299 samples landed in
+multi-member groups, including groups of 10 and 12 unrelated
+samples. Measuring the scores showed the cause: the spectral
+fingerprint scores 0.88–0.95 for *unrelated* real samples (their
+log-spectra share a common slope), while the waveform fingerprint
+scores ~0 for unrelated samples and ≥ 0.93 for true duplicates.
+Grouping and `--similar-*` now use the waveform fingerprint
+only, and the spectral fingerprint is kept in the DB for
+inspection but not used. After the fix, `regroup` gives 4 pairs
+(8 samples): two ST-01 drum samples reused across MODs at
+similarity 1.000, and two same-song pairs at 0.930 / 0.992.
+The synthetic vocal variants still group together (waveform 1.000
+for all four forms).
+
+Two bugs were found and fixed by this test: log-spaced spectral
+band edges colliding at low bins, and per-band mean removal leaving
+only quantisation noise on near-constant spectra.
+
+## What ends up in samples/, and how big is it?
+
+Without `--no-wav`, one 16-bit WAV per *unique* sample — deduplicated,
+so a sample reused in 50 MODs is written once, not 50 times. Each
+WAV is unlooped (one pass through the loop), at the MOD's native
+~8,287 Hz, so it is about 16 KB per second of audio, or roughly
+twice the raw 8-bit sample data plus a 44-byte header. The 20-MOD
+test batch: 299 unique samples, 4,849,550 raw bytes, 9,712,256 bytes
+of WAVs (~9.7 MB).
+
+If that is too much disk, run with `--no-wav` instead:
+
+```
+python3 mod-sample-db.py /path/to/mods --db mods.db --no-wav
+```
+
+Then `samples/` is never created and nothing audio is written. The
+DB still holds everything except the audio itself: hashes,
+fingerprints, names, occurrences, groups, and (if you run those
+stages) transcripts and labels. Transcription/classification still
+work — each sample is extracted to a throwaway temp WAV just for
+that one model call, then deleted. To hear a sample later,
+re-extract it from its source MOD. Note: a later re-run on the same
+DB skips MODs already recorded, so it will *not* backfill WAVs for
+samples indexed with `--no-wav` — to get WAVs for an existing
+`--no-wav` DB, re-scan into a fresh `--db` (new MODs added later do
+get WAVs on that first scan).
+
+The scan summary now reports `wav_bytes_if_written`, so a `--no-wav`
+run tells you exactly how much disk the WAVs *would* have taken
+before you commit to them.
+
+## Progress
+
+Three live progress lines, all `\r` + flush, updated at most twice a
+second, so no phase runs silently:
+
+```
+Finding MODs: 331 dirs, 3030 files, 30 .mod so far (bigtree)
+[11/20] 36443_daydrea2.mod   mods=10 skipped=0 new_samples=180 4.6 mods/s
+Grouping: seed 256/5000 groups=236 grouped=256 (0.7s)
+```
+
+The first covers the directory walk itself — collecting the file
+list before any MOD is parsed — which is the long silent phase on
+a large tree or a slow NAS mount. The walk runs 8 directory
+listings in parallel (threads, `--walk-workers N`, 1 = sequential):
+the walk is I/O-latency bound, not CPU bound, so one listing at a
+time spends most of its life waiting on the filesystem, and
+parallel listings hide most of that latency. A native rewrite of
+the walk alone would gain almost nothing — Python's `os.scandir`
+is already a C call — parallelism is the fix, in either language.
+The second covers the scan, and the third the near-duplicate
+grouping pass that runs after it.
+Grouping is vectorised (one BLAS product per 256-seed block, not
+a Python double loop): 5,000 samples group in 13.5s on this box,
+with the same 4 true pairs on the real 20-MOD batch. It is still
+O(n^2) in total, so at very large n expect roughly a minute at
+10,000 samples and twenty minutes at 50,000 — with the line above
+showing where it is. Skipped/broken MODs are reported on stderr.
+
+One SQLite file (`--db`) plus one WAV per unique sample in `--out`,
+named `<sha256[:16]>.wav`. That split is deliberate:
+
+- **The DB is the relational part** — `samples` (one row per unique
+  sample, with both fingerprint vectors as BLOBs), `occurrences`
+  (which MOD, which slot, sample name, volume), `transcripts`
+  (model, language, text, confidence), `labels` (model, label,
+  score), `groups` (near-duplicate group id), `mods` (song name,
+  path, file hash). A sample reused in 50 MODs is stored once, with
+  50 occurrence rows.
+- **The WAVs are the audio** — so the DB stays small and portable,
+  and any hit can be played back from its `wav_path`. Keep the two
+  together; the DB alone is the index, not the archive.
+- **Incremental** — a MOD whose SHA-256 is already in `mods` is
+  skipped, so re-running over a growing collection only processes
+  new files. Back the pair up together (`mods.db` + `samples/`).
+
+## Search
+
+No server, no re-scan — search is SQL over that one file, via the
+`search` subcommand:
+
+```
+python3 mod-sample-db.py search --db mods.db --text hello
+python3 mod-sample-db.py search --db mods.db --label "kick drum" --min-score 0.5
+python3 mod-sample-db.py search --db mods.db --name st-01 --mod myfavouritetune
+python3 mod-sample-db.py search --db mods.db --group g0003
+python3 mod-sample-db.py search --db mods.db --speech-only --min-confidence 0.8
+python3 mod-sample-db.py search --db mods.db --similar-wav samples/ab12cd34.wav
+python3 mod-sample-db.py search --db mods.db --similar-sha ab12cd34
+python3 mod-sample-db.py search --db mods.db --text hello --json
+```
+
+Filters combine with AND. `--similar-*` is search-by-example: it
+fingerprints the target (from a stored sample or any WAV) and ranks
+every sample by its waveform-fingerprint cosine, returning those
+≥ `--threshold` (default 0.92), best first — the same
+near-duplicate logic as the scan, but for one query sample.
+
+For ad-hoc questions the `sqlite3` CLI works directly on the same
+file, e.g. most-reused samples, or all transcripts containing a
+word:
+
+```
+sqlite3 mods.db "SELECT sample_sha, COUNT(*) c FROM occurrences
+  GROUP BY sample_sha ORDER BY c DESC LIMIT 10;"
+sqlite3 mods.db "SELECT sample_sha, text FROM transcripts
+  WHERE text LIKE '%hello%';"
+```
+
+Text search is `LIKE` on the transcript / sample name / song name,
+which is fast enough for tens of thousands of samples. If the
+collection grows well past that, add an FTS5 table on
+`transcripts.text` — the storage format does not need to change.
+
+Verified on synthetic MODs (2 MODs, 5 unique samples): `--text`,
+`--label`, `--name`, `--mod`, `--group`, `--similar-wav` and
+`--json` all returned the expected hits, including the resampled
+vocal variant via `--similar-wav` at similarity 1.000.
+
+## Not verified here
+
+The transcription and classification stages are written but not
+run — this box has no torch/GPU. Run them on the 3090 box first
+on a handful of speech-like samples:
+`pip install faster-whisper` then `--transcribe`; `pip install
+transformers soundfile` then `--classify`. Parakeet TDT 0.6B v3
+via NeMo is the faster, more accurate English alternative to
+Whisper — swap it in `transcribe_file()` if you prefer it.
+
+## Known limits
+
+- The waveform fingerprint assumes variants start at the same
+  point (no trimming / offset). A trimmed copy will score low on
+  it; catching that needs cross-correlation with a lag search —
+  not implemented yet.
+- A sample pitched up/down *in the MOD* (different period, same
+  sample data) is the same bytes, so it deduplicates exactly;
+  only data-level resampling needs the fingerprint.
+- Very short samples (< ~30 ms) have too little spectrum/waveform
+  to fingerprint reliably; they still deduplicate exactly.
