@@ -392,6 +392,15 @@ their audio length — so a slow run can be told apart into
 model-bound, long-sample-bound, or overhead-bound at a
 glance.
 
+**Module-ordered pass:** pending samples are processed
+grouped by source module, and parsed modules are cached
+(LRU, 16 entries, validated by file size/mtime), so each
+module is read once per pass instead of once per sample —
+on slow storage the read, not the model, is the bottleneck.
+The summary also reports queue wait: the time the main
+thread spent stalled waiting for extraction, i.e. how much
+of the wall the pipeline failed to hide.
+
 ## Known limits
 
 - The waveform fingerprint assumes variants start at the same

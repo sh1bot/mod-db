@@ -114,6 +114,7 @@ import sqlite3
 import struct
 import sys
 import wave
+from collections import OrderedDict
 
 import numpy as np
 
@@ -766,7 +767,7 @@ def classify_file(wav_path, backend="panns"):
 
 # ---------------------------------------------------------------- DB-driven AI pass
 
-def _extract_sample_audio(db, sample_sha):
+def _extract_sample_audio(db, sample_sha, module_cache=None):
     """Return (audio, rate) for a sample already in the DB.
 
     audio is float64 in the int8 scale the rest of this file uses.
@@ -776,6 +777,16 @@ def _extract_sample_audio(db, sample_sha):
     via trackmod).  Returns None when the audio cannot be got
     either way — e.g. a --no-wav DB whose source module has since
     moved — and the caller skips that sample with a note.
+
+    module_cache, when given, is an OrderedDict keyed by module
+    path holding (size, mtime_ns, parsed samples) for the last
+    few modules parsed, so samples sharing a source module do
+    not each re-read and re-parse the whole file.  Entries are
+    validated against the file's current size/mtime, so a
+    module changed since it was cached is re-parsed, and the
+    cache is capped at 16 modules (LRU).  Only one thread ever
+    touches a given cache — the AI pass's producer, or the main
+    thread when extraction is inline — so no lock is needed.
     """
     row = db.execute("SELECT wav_path FROM samples WHERE sha256=?",
                      (sample_sha,)).fetchone()
@@ -792,17 +803,38 @@ def _extract_sample_audio(db, sample_sha):
     if not occ:
         return None
     slot, path = occ
-    try:
-        ext = os.path.splitext(path)[1].lower()
-        if ext == ".mod":
-            try:
-                _, samples = parse_mod(path)
-            except Exception:  # noqa: BLE001 - misnamed module fallback
+    samples = None
+    if module_cache is not None:
+        try:
+            st = os.stat(path)
+            entry = module_cache.get(path)
+            if (entry is not None and entry[0] == st.st_size
+                    and entry[1] == st.st_mtime_ns):
+                module_cache.move_to_end(path)
+                samples = entry[2]
+        except OSError:  # noqa: BLE001 - stat failed, parse below
+            pass
+    if samples is None:
+        try:
+            ext = os.path.splitext(path)[1].lower()
+            if ext == ".mod":
+                try:
+                    _, samples = parse_mod(path)
+                except Exception:  # noqa: BLE001 - misnamed module fallback
+                    _, samples = parse_trackmod(path)
+            else:
                 _, samples = parse_trackmod(path)
-        else:
-            _, samples = parse_trackmod(path)
-    except Exception:  # noqa: BLE001 - source unreadable, skip sample
-        return None
+        except Exception:  # noqa: BLE001 - source unreadable, skip sample
+            return None
+        if module_cache is not None:
+            try:
+                st = os.stat(path)
+                module_cache[path] = (st.st_size, st.st_mtime_ns,
+                                      samples)
+                while len(module_cache) > 16:  # LRU cap
+                    module_cache.popitem(last=False)
+            except OSError:  # noqa: BLE001 - cache optional, skip it
+                pass
     if slot < 0 or slot >= len(samples):
         return None
     s = samples[slot]
@@ -810,6 +842,38 @@ def _extract_sample_audio(db, sample_sha):
         return None
     audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
     return audio, int(s.get("rate") or NOMINAL_RATE)
+
+
+def _pending_shas(db, kind, force=False, label_model=None):
+    """SHAs still missing a result for this AI stage, ordered by
+    source module.
+
+    The order matters for extraction cost: _extract_sample_audio
+    re-parses a sample's source module, so processing all of one
+    module's samples together — with the parsed-module cache —
+    reads each module once per pass instead of once per sample.
+    The module is the first recorded occurrence (lowest
+    occurrences.id), the same one _extract_sample_audio uses.
+    Samples with no occurrence (orphans, or WAV-only) sort first
+    on the NULL path.  Within a module the order is by SHA, so
+    the pass is still deterministic.
+    """
+    if kind == "transcribe":
+        where = ("s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
+                 if not force else "1")
+        params = ()
+    else:
+        where = ("s.sha256 NOT IN (SELECT sample_sha FROM labels "
+                 "WHERE model=?)" if not force else "1")
+        params = (label_model,) if not force else ()
+    return [r[0] for r in db.execute(
+        "SELECT s.sha256 FROM samples s "
+        "LEFT JOIN (SELECT sample_sha, MIN(id) AS fid FROM occurrences "
+        "           GROUP BY sample_sha) f ON f.sample_sha = s.sha256 "
+        "LEFT JOIN occurrences o ON o.id = f.fid "
+        "LEFT JOIN mods m ON m.mod_sha = o.mod_sha "
+        f"WHERE {where} ORDER BY m.path, s.sha256",
+        params).fetchall()]
 
 
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
@@ -841,7 +905,11 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     file reads and module re-parsing are CPU work, and the two
     overlap instead of alternating.  Audio is passed to the
     model in memory (transcribe_audio / classify_audio) — no
-    temp WAV is written and read back per sample.
+    temp WAV is written and read back per sample.  Pending
+    samples are ordered by source module and parsed modules
+    are cached (see _extract_sample_audio), so each module is
+    read once per pass instead of once per sample — on slow
+    storage that read, not the model, is the bottleneck.
     Returns (done, skipped, timing) counts and the timing
     breakdown dict from _timing_summary.
     """
@@ -855,7 +923,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             for s in shas:
                 t_e = time.time()
                 try:
-                    got = _extract_sample_audio(pdb, s)
+                    got = _extract_sample_audio(pdb, s, module_cache)
                 except Exception:  # noqa: BLE001 - skip this sample
                     got = None
                 # Queue items carry their extraction time, so the
@@ -867,21 +935,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             out_q.put(None)  # sentinel: no more samples coming
 
     if kind == "transcribe":
-        pending = db.execute(
-            "SELECT sha256 FROM samples WHERE sha256 NOT IN "
-            "(SELECT sample_sha FROM transcripts) ORDER BY sha256"
-            ).fetchall() if not force else db.execute(
-            "SELECT sha256 FROM samples ORDER BY sha256").fetchall()
+        label_model = None
     else:
         label_model = (CLAP_MODEL_NAME if classify_backend == "clap"
                        else PANNS_MODEL_NAME)
-        pending = db.execute(
-            "SELECT sha256 FROM samples WHERE sha256 NOT IN "
-            "(SELECT sample_sha FROM labels "
-            " WHERE model=?) ORDER BY sha256",
-            (label_model,)).fetchall() if not force else db.execute(
-            "SELECT sha256 FROM samples ORDER BY sha256").fetchall()
-    shas = [r[0] for r in pending]
+    shas = _pending_shas(db, kind, force=force,
+                         label_model=label_model)
     if limit:
         shas = shas[:limit]
     done = skipped = 0
@@ -889,13 +948,21 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     # Timing breakdown (see the summary printed at the end):
     # extract_s is total extraction time, measured in the
     # producer thread — when prefetching, it overlaps the model
-    # instead of adding to the wall time; model_times holds
-    # (seconds, sha, audio seconds) per model call, so the
-    # slowest samples can be named; commit_s is total time in
-    # _commit_with_retry.
+    # instead of adding to the wall time; queue_wait_s is the
+    # time this thread spent blocked waiting for the producer,
+    # i.e. how much of the wall the pipeline failed to hide;
+    # model_times holds (seconds, sha, audio seconds) per model
+    # call, so the slowest samples can be named; commit_s is
+    # total time in _commit_with_retry.
     extract_s = 0.0
     commit_s = 0.0
+    queue_wait_s = 0.0
     model_times = []
+    # Parsed modules, cached so samples sharing a source module
+    # do not each re-read and re-parse it.  Only the producer
+    # thread touches this (or this thread, when extraction is
+    # inline below) — never both at once.
+    module_cache = OrderedDict()
     # Prefetch, when the DB is a real file: the producer thread
     # extracts ahead while this thread runs the model.  For an
     # in-memory DB there is no path to open a second connection
@@ -914,7 +981,9 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                   f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
                   end="", flush=True)
         if prefetch_q is not None:
+            t_q = time.time()
             item = prefetch_q.get()
+            queue_wait_s += time.time() - t_q
             if item is None:  # producer died: stop, do not hang
                 print(f"  prefetch ended early at {sha[:16]}",
                       file=sys.stderr)
@@ -924,7 +993,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             extract_s += t_extract
         else:
             t_e = time.time()
-            got = _extract_sample_audio(db, sha)
+            got = _extract_sample_audio(db, sha, module_cache)
             extract_s += time.time() - t_e
         if got is None:
             print(f"  skip {sha[:16]}: audio unavailable", file=sys.stderr)
@@ -980,12 +1049,13 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         done += 1
     print()
     timing = _timing_summary(time.time() - t0, extract_s, commit_s,
-                             model_times)
+                             model_times, queue_wait_s)
     print(timing["text"])
     return done, skipped, timing
 
 
-def _timing_summary(wall_s, extract_s, commit_s, model_times):
+def _timing_summary(wall_s, extract_s, commit_s, model_times,
+                    queue_wait_s=0.0):
     """Timing breakdown for an _ai_pass run, as text + JSON-able dict.
 
     model_times is [(seconds, sha, audio seconds)] per model
@@ -993,7 +1063,10 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times):
     reported separately from the steady-state average.  When
     prefetching, extract_s overlaps the model instead of adding
     to the wall time — compare extract_s with wall_s to see how
-    much was hidden.
+    much was hidden; queue_wait_s is the time the main thread
+    spent blocked waiting for the producer, i.e. how much of
+    the wall the pipeline failed to hide (near zero when the
+    model is the slow stage, near the wall when extraction is).
     """
     n = len(model_times)
     model_s = sum(t for t, _, _ in model_times)
@@ -1010,6 +1083,10 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times):
         f"({'overlapped with model' if extract_s < wall_s else 'inline, adds to wall time'}), "
         f"commit {commit_s:.1f}s total",
     ]
+    if queue_wait_s > 0.05:
+        lines.append(
+            f"  queue wait {queue_wait_s:.1f}s (main thread stalled "
+            f"waiting for extraction)")
     for t, sha, audio_s in slowest:
         lines.append(f"  slowest: {sha[:16]} model {t:.2f}s, "
                      f"audio {audio_s:.1f}s")
@@ -1021,6 +1098,7 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times):
         "model_steady_avg_s": round(rest_avg, 3),
         "extract_s": round(extract_s, 2),
         "commit_s": round(commit_s, 2),
+        "queue_wait_s": round(queue_wait_s, 2),
         "slowest": [{"sha": sha, "model_s": round(t, 2),
                      "audio_s": round(a, 1)}
                     for t, sha, a in slowest],
