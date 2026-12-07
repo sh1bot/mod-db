@@ -842,7 +842,8 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     overlap instead of alternating.  Audio is passed to the
     model in memory (transcribe_audio / classify_audio) — no
     temp WAV is written and read back per sample.
-    Returns (done, skipped) counts.
+    Returns (done, skipped, timing) counts and the timing
+    breakdown dict from _timing_summary.
     """
     import queue
     import threading
@@ -852,11 +853,15 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         pdb = connect_db(db_path)
         try:
             for s in shas:
+                t_e = time.time()
                 try:
                     got = _extract_sample_audio(pdb, s)
                 except Exception:  # noqa: BLE001 - skip this sample
                     got = None
-                out_q.put((s, got))
+                # Queue items carry their extraction time, so the
+                # main thread can report the timing breakdown
+                # without shared mutable state.
+                out_q.put((s, got, time.time() - t_e))
         finally:
             pdb.close()
             out_q.put(None)  # sentinel: no more samples coming
@@ -881,6 +886,16 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         shas = shas[:limit]
     done = skipped = 0
     t0 = time.time()
+    # Timing breakdown (see the summary printed at the end):
+    # extract_s is total extraction time, measured in the
+    # producer thread — when prefetching, it overlaps the model
+    # instead of adding to the wall time; model_times holds
+    # (seconds, sha, audio seconds) per model call, so the
+    # slowest samples can be named; commit_s is total time in
+    # _commit_with_retry.
+    extract_s = 0.0
+    commit_s = 0.0
+    model_times = []
     # Prefetch, when the DB is a real file: the producer thread
     # extracts ahead while this thread runs the model.  For an
     # in-memory DB there is no path to open a second connection
@@ -904,27 +919,35 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 print(f"  prefetch ended early at {sha[:16]}",
                       file=sys.stderr)
                 break
-            _sha_q, got = item
+            _sha_q, got, t_extract = item
             assert _sha_q == sha  # single producer, FIFO order
+            extract_s += t_extract
         else:
+            t_e = time.time()
             got = _extract_sample_audio(db, sha)
+            extract_s += time.time() - t_e
         if got is None:
             print(f"  skip {sha[:16]}: audio unavailable", file=sys.stderr)
             skipped += 1
             continue
         audio, rate = got
+        audio_s = len(audio) / max(rate, 1)
         if kind == "transcribe":
+            t_m = time.time()
             r = transcribe_audio(audio, rate, model_name=model_name)
+            model_times.append((time.time() - t_m, sha, audio_s))
             if r is None:
                 print("transcribe unavailable: faster-whisper is not "
                       "installed (pip install faster-whisper)",
                       file=sys.stderr)
-                return done, skipped
+                return done, skipped, _timing_summary(
+                    time.time() - t0, extract_s, commit_s, model_times)
             db.execute(
                 "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
                 (sha, r["model"], r["language"], r["text"],
                  r["confidence"], r["no_speech_prob"]))
         else:
+            t_m = time.time()
             try:
                 labels = classify_audio(audio, rate,
                                         backend=classify_backend)
@@ -935,6 +958,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       file=sys.stderr)
                 skipped += 1
                 continue
+            model_times.append((time.time() - t_m, sha, audio_s))
             if labels is None:
                 print("classify unavailable: "
                       "panns-inference/torch/soundfile are not installed "
@@ -942,17 +966,65 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       "for PANNs, or transformers/soundfile "
                       "(pip install transformers soundfile) for CLAP",
                       file=sys.stderr)
-                return done, skipped
+                return done, skipped, _timing_summary(
+                    time.time() - t0, extract_s, commit_s, model_times)
             db.execute("DELETE FROM labels WHERE sample_sha=? "
                        "AND model=?", (sha, label_model))
             for label, score in labels:
                 db.execute(
                     "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
                     (sha, label_model, label, score))
+        t_c = time.time()
         _commit_with_retry(db)
+        commit_s += time.time() - t_c
         done += 1
     print()
-    return done, skipped
+    timing = _timing_summary(time.time() - t0, extract_s, commit_s,
+                             model_times)
+    print(timing["text"])
+    return done, skipped, timing
+
+
+def _timing_summary(wall_s, extract_s, commit_s, model_times):
+    """Timing breakdown for an _ai_pass run, as text + JSON-able dict.
+
+    model_times is [(seconds, sha, audio seconds)] per model
+    call.  The first call includes the model load, so it is
+    reported separately from the steady-state average.  When
+    prefetching, extract_s overlaps the model instead of adding
+    to the wall time — compare extract_s with wall_s to see how
+    much was hidden.
+    """
+    n = len(model_times)
+    model_s = sum(t for t, _, _ in model_times)
+    first_s = model_times[0][0] if model_times else 0.0
+    rest = [t for t, _, _ in model_times[1:]]
+    rest_avg = sum(rest) / len(rest) if rest else 0.0
+    slowest = sorted(model_times, reverse=True)[:5]
+    lines = [
+        f"timing: wall {wall_s:.1f}s for {n} samples "
+        f"({n / max(wall_s, 0.1):.2f}/s)",
+        f"  model {model_s:.1f}s total, first call {first_s:.1f}s "
+        f"(includes model load), steady-state avg {rest_avg:.2f}s/sample",
+        f"  extract {extract_s:.1f}s total "
+        f"({'overlapped with model' if extract_s < wall_s else 'inline, adds to wall time'}), "
+        f"commit {commit_s:.1f}s total",
+    ]
+    for t, sha, audio_s in slowest:
+        lines.append(f"  slowest: {sha[:16]} model {t:.2f}s, "
+                     f"audio {audio_s:.1f}s")
+    return {
+        "text": "\n".join(lines),
+        "wall_s": round(wall_s, 2),
+        "model_s": round(model_s, 2),
+        "first_model_s": round(first_s, 2),
+        "model_steady_avg_s": round(rest_avg, 3),
+        "extract_s": round(extract_s, 2),
+        "commit_s": round(commit_s, 2),
+        "slowest": [{"sha": sha, "model_s": round(t, 2),
+                     "audio_s": round(a, 1)}
+                    for t, sha, a in slowest],
+    }
 
 
 def main_ai(argv, kind):
@@ -1009,11 +1081,14 @@ def main_ai(argv, kind):
         model_name = "large-v3-turbo"
         classify_backend = "panns"
     db = connect_db(args.db)
-    done, skipped = _ai_pass(db, kind, limit=args.limit,
-                             force=args.force, model_name=model_name,
-                             classify_backend=classify_backend)
+    done, skipped, timing = _ai_pass(db, kind, limit=args.limit,
+                                     force=args.force,
+                                     model_name=model_name,
+                                     classify_backend=classify_backend)
     db.close()
-    print(json.dumps({"kind": kind, "done": done, "skipped": skipped},
+    print(json.dumps({"kind": kind, "done": done, "skipped": skipped,
+                      "timing": {k: v for k, v in timing.items()
+                                 if k != "text"}},
                      indent=2))
     return 0
 

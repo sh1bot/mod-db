@@ -381,6 +381,17 @@ in-memory audio is provably the same as the file path:
 WAV written from it feed the model arrays differing by at
 most 3e-05 (WAV quantisation).
 
+**Timing breakdown:** every pass prints a summary at the
+end, and the same numbers are in the JSON it prints:
+wall time and samples/s, model total, first call separately
+(it includes the model load) and the steady-state average
+per sample, total extraction time (overlapped with the
+model when prefetching, so it does not add to the wall
+time), total commit time, and the 5 slowest samples with
+their audio length — so a slow run can be told apart into
+model-bound, long-sample-bound, or overhead-bound at a
+glance.
+
 ## Known limits
 
 - The waveform fingerprint assumes variants start at the same
