@@ -279,7 +279,13 @@ needs either: `transcribe_file()` now decodes the WAV itself
 (stdlib `wave`, resampled to 16 kHz) and passes a float32 numpy
 array to the model, so PyAV is never touched — verified with a
 stub model that it receives a 16,000-sample float32 array for
-both 44.1 kHz and 8,287 Hz inputs.
+both 44.1 kHz and 8,287 Hz inputs. One follow-on from the same
+change: the first version also passed `sampling_rate=16000` to
+`transcribe()`, which that method does not accept (it assumes
+16 kHz for ndarray input), so it raised `TypeError:
+WhisperModel.transcribe() got an unexpected keyword argument
+'sampling_rate'`. That argument was removed; the array is 16 kHz
+by construction.
 
 ## Transcribing / labelling samples already in the DB
 

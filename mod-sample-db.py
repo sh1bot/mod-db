@@ -489,8 +489,12 @@ def transcribe_file(wav_path, model_name="large-v3-turbo"):
     except Exception:  # noqa: BLE001 - not a WAV we can decode: let
         # faster-whisper try the path itself (PyAV) as before.
         audio = wav_path
-    segments, info = model.transcribe(
-        audio, beam_size=5, vad_filter=True, sampling_rate=16000)
+    # No sampling_rate argument: WhisperModel.transcribe() does
+    # not accept one (it assumes 16 kHz for ndarray input, which
+    # is what _read_wav_16k produces) — passing it raises
+    # "transcribe() got an unexpected keyword argument
+    # 'sampling_rate'".
+    segments, info = model.transcribe(audio, beam_size=5, vad_filter=True)
     text, logprob = [], 0.0
     n = 0
     for seg in segments:
