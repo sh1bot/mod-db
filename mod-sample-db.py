@@ -430,6 +430,42 @@ _WHISPER_MODEL = None  # (model_name, WhisperModel)
 _CLAP_MODEL = None     # (ClapProcessor, ClapModel)
 
 
+def _read_wav_16k(wav_path):
+    """Read a WAV as a mono float32 array at 16 kHz, with stdlib only.
+
+    faster-whisper decodes a file path through PyAV, and
+    faster-whisper 1.2.1 calls av.open(..., metadata_errors=...),
+    which PyAV 19 removed — every transcription then fails with
+    "open() got an unexpected keyword argument 'metadata_errors'"
+    before a word is transcribed.  The fix in faster-whisper is
+    merged but unreleased, and the other fix is pinning av<19.
+    This function sidesteps both: WhisperModel.transcribe()
+    accepts a numpy array directly, so we decode the WAV
+    ourselves (our WAVs are always 16-bit mono, written by
+    write_wav) and resample to 16 kHz, and PyAV is never touched.
+    """
+    with wave.open(wav_path, "rb") as w:
+        n_ch, width, rate, n = (w.getnchannels(), w.getsampwidth(),
+                                w.getframerate(), w.getnframes())
+        raw = w.readframes(n)
+    if width == 2:
+        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+    elif width == 1:
+        pcm = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64)
+               - 128.0) / 128.0
+    elif width == 4:
+        pcm = np.frombuffer(raw, dtype=np.int32).astype(np.float64) / 2147483648.0
+    else:
+        raise ValueError(f"unsupported WAV sample width {width}")
+    if n_ch > 1:
+        pcm = pcm.reshape(-1, n_ch).mean(axis=1)
+    if rate != 16000 and len(pcm) > 1:
+        n_out = max(1, int(round(len(pcm) * 16000 / rate)))
+        pcm = np.interp(np.linspace(0, len(pcm) - 1, n_out),
+                        np.arange(len(pcm)), pcm)
+    return pcm.astype(np.float32)
+
+
 def transcribe_file(wav_path, model_name="large-v3-turbo"):
     """faster-whisper transcription. Returns dict or None if unavailable.
 
@@ -448,7 +484,13 @@ def transcribe_file(wav_path, model_name="large-v3-turbo"):
         _WHISPER_MODEL = (model_name, WhisperModel(
             model_name, device="cuda", compute_type="float16"))
     model = _WHISPER_MODEL[1]
-    segments, info = model.transcribe(wav_path, beam_size=5, vad_filter=True)
+    try:
+        audio = _read_wav_16k(wav_path)
+    except Exception:  # noqa: BLE001 - not a WAV we can decode: let
+        # faster-whisper try the path itself (PyAV) as before.
+        audio = wav_path
+    segments, info = model.transcribe(
+        audio, beam_size=5, vad_filter=True, sampling_rate=16000)
     text, logprob = [], 0.0
     n = 0
     for seg in segments:

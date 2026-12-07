@@ -268,6 +268,19 @@ thousands of samples would have dominated the run. Both now load
 once per process and cache the model (verified with a stub
 faster-whisper: 2 calls, 1 model instantiation).
 
+A second one, found from a real traceback on 2026-12-06:
+faster-whisper 1.2.1 decodes a file path through PyAV and calls
+`av.open(..., metadata_errors="ignore")`, which PyAV 19 removed,
+so every transcription failed with `TypeError: open() got an
+unexpected keyword argument 'metadata_errors'` before a word was
+transcribed. The fix is merged upstream but unreleased, and the
+quick workaround is `pip install 'av<19'`. The script no longer
+needs either: `transcribe_file()` now decodes the WAV itself
+(stdlib `wave`, resampled to 16 kHz) and passes a float32 numpy
+array to the model, so PyAV is never touched — verified with a
+stub model that it receives a 16,000-sample float32 array for
+both 44.1 kHz and 8,287 Hz inputs.
+
 ## Transcribing / labelling samples already in the DB
 
 The scan only runs `--transcribe` / `--classify` on samples it is
