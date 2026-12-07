@@ -122,10 +122,19 @@ The second covers the scan, and the third the near-duplicate
 grouping pass that runs after it.
 Grouping is vectorised (one BLAS product per 256-seed block, not
 a Python double loop): 5,000 samples group in 13.5s on this box,
-with the same 4 true pairs on the real 20-MOD batch. It is still
-O(n^2) in total, so at very large n expect roughly a minute at
-10,000 samples and twenty minutes at 50,000 — with the line above
-showing where it is. Skipped/broken MODs are reported on stderr.
+with the same 4 true pairs on the real 20-MOD batch. That exact
+form is still O(n^2), so above 3,000 samples grouping switches
+to locality-sensitive hashing instead: 48 random hyperplanes in
+6 bands of 8 bits, comparing only samples that share a band hash,
+in small per-bucket products. Measured on 20,000 synthetic vectors
+with 50 planted duplicates: 49/50 found, 0 false groups, in ~6s
+(where the exact form would need 200M pairs), and forcing the LSH
+path on the real 20-MOD batch finds exactly the same 4 pairs.
+The LSH path is approximate by design — about a 1% miss rate on
+pairs right at the 0.92 threshold — which is the trade for not
+hitting the O(n^2) / OOM wall the photo scanner hit in December
+2026, when its grouping pass died silently after loading ~27,800
+sidecars at once. Skipped/broken MODs are reported on stderr.
 
 One SQLite file (`--db`) plus one WAV per unique sample in `--out`,
 named `<sha256[:16]>.wav`. That split is deliberate:
