@@ -74,6 +74,12 @@ Usage:
   # (e.g. after a grouping-rule change) without re-scanning:
   python3 mod-sample-db.py regroup --db mods.db [--threshold 0.92]
 
+  # run the AI stages over samples ALREADY in the DB (the scan
+  # only runs them on first-indexed samples, so a later run with
+  # --transcribe would skip already-indexed modules entirely):
+  python3 mod-sample-db.py transcribe --db mods.db [--limit 50]
+  python3 mod-sample-db.py classify --db mods.db [--limit 50]
+
 Storage is one SQLite file (the --db) plus one WAV per unique sample
 in --out, named <sha256[:16]>.wav.  The DB holds the relational part
 (samples <-> occurrences <-> transcripts <-> labels <-> groups) and
@@ -451,6 +457,186 @@ def classify_file(wav_path, prompts=CLAP_PROMPTS):
         scores = model(**inputs).logits_per_audio.softmax(dim=-1)[0]
     return sorted(zip(prompts, scores.cpu().tolist()),
                   key=lambda t: -t[1])[:5]
+
+
+# ---------------------------------------------------------------- DB-driven AI pass
+
+def _extract_sample_audio(db, sample_sha):
+    """Return (audio, rate) for a sample already in the DB.
+
+    audio is float64 in the int8 scale the rest of this file uses.
+    Prefers the stored WAV when it exists on disk; otherwise
+    re-extracts the sample from its first recorded occurrence by
+    re-parsing that source module (MOD via parse_mod, XM/S3M/IT
+    via trackmod).  Returns None when the audio cannot be got
+    either way — e.g. a --no-wav DB whose source module has since
+    moved — and the caller skips that sample with a note.
+    """
+    row = db.execute("SELECT wav_path FROM samples WHERE sha256=?",
+                     (sample_sha,)).fetchone()
+    if row and row[0] and os.path.exists(row[0]):
+        try:
+            return _read_wav_mono(row[0])
+        except Exception:  # noqa: BLE001 - fall through to re-extraction
+            pass
+    occ = db.execute(
+        "SELECT o.slot, m.path FROM occurrences o "
+        "JOIN mods m ON m.mod_sha = o.mod_sha "
+        "WHERE o.sample_sha=? ORDER BY o.id LIMIT 1",
+        (sample_sha,)).fetchone()
+    if not occ:
+        return None
+    slot, path = occ
+    try:
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".mod":
+            try:
+                _, samples = parse_mod(path)
+            except Exception:  # noqa: BLE001 - misnamed module fallback
+                _, samples = parse_trackmod(path)
+        else:
+            _, samples = parse_trackmod(path)
+    except Exception:  # noqa: BLE001 - source unreadable, skip sample
+        return None
+    if slot < 0 or slot >= len(samples):
+        return None
+    s = samples[slot]
+    if s["length"] == 0 or len(s["data"]) == 0:
+        return None
+    audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
+    return audio, int(s.get("rate") or NOMINAL_RATE)
+
+
+def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo"):
+    """Run one AI stage over samples already in the DB.
+
+    kind is "transcribe" or "classify".  This is the pass the
+    inline scan stages cannot do: the scan only runs the models
+    on samples it is indexing for the first time, so modules
+    already in the DB are skipped and their samples never get
+    transcripts or labels.  This pass works the other way round —
+    it walks the DB, picks the samples with no result yet for
+    this stage, extracts each one's audio (stored WAV, else
+    re-extracted from its source module) to a throwaway temp
+    WAV, runs the model, and commits one sample at a time, so
+    killing it loses at most the sample in flight.  Re-running
+    it only processes samples still missing a result, unless
+    --force is given.
+    Returns (done, skipped) counts.
+    """
+    import tempfile
+    import time
+    if kind == "transcribe":
+        pending = db.execute(
+            "SELECT sha256 FROM samples WHERE sha256 NOT IN "
+            "(SELECT sample_sha FROM transcripts) ORDER BY sha256"
+            ).fetchall() if not force else db.execute(
+            "SELECT sha256 FROM samples ORDER BY sha256").fetchall()
+    else:
+        pending = db.execute(
+            "SELECT sha256 FROM samples WHERE sha256 NOT IN "
+            "(SELECT sample_sha FROM labels "
+            " WHERE model='laion/clap-htsat-unfused') ORDER BY sha256"
+            ).fetchall() if not force else db.execute(
+            "SELECT sha256 FROM samples ORDER BY sha256").fetchall()
+    shas = [r[0] for r in pending]
+    if limit:
+        shas = shas[:limit]
+    done = skipped = 0
+    t0 = time.time()
+    for i, sha in enumerate(shas, 1):
+        if i % 10 == 0 or i == len(shas):
+            print(f"\r[{i}/{len(shas)}] {kind} done={done} "
+                  f"skipped={skipped} "
+                  f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
+                  end="", flush=True)
+        got = _extract_sample_audio(db, sha)
+        if got is None:
+            print(f"  skip {sha[:16]}: audio unavailable", file=sys.stderr)
+            skipped += 1
+            continue
+        audio, rate = got
+        fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            write_wav(tmp_path, audio, rate=rate)
+            if kind == "transcribe":
+                r = transcribe_file(tmp_path, model_name=model_name)
+                if r is None:
+                    print("transcribe unavailable: faster-whisper is not "
+                          "installed (pip install faster-whisper)",
+                          file=sys.stderr)
+                    return done, skipped
+                db.execute(
+                    "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+                    (sha, r["model"], r["language"], r["text"],
+                     r["confidence"], r["no_speech_prob"]))
+            else:
+                labels = classify_file(tmp_path)
+                if labels is None:
+                    print("classify unavailable: transformers/soundfile "
+                          "are not installed "
+                          "(pip install transformers soundfile)",
+                          file=sys.stderr)
+                    return done, skipped
+                db.execute("DELETE FROM labels WHERE sample_sha=? "
+                           "AND model='laion/clap-htsat-unfused'", (sha,))
+                for label, score in labels:
+                    db.execute(
+                        "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
+                        (sha, "laion/clap-htsat-unfused", label, score))
+            db.commit()
+            done += 1
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    print()
+    return done, skipped
+
+
+def main_ai(argv, kind):
+    ap = argparse.ArgumentParser(
+        prog=f"mod-sample-db.py {kind}",
+        description=f"Run {kind} over samples already in the DB "
+                    f"(see _ai_pass).")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--limit", type=int, default=0,
+                    help="only process this many samples (0 = all pending)")
+    ap.add_argument("--force", action="store_true",
+                    help="re-run samples that already have a result")
+    if kind == "transcribe":
+        ap.add_argument("--model", default="large-v3-turbo",
+                        help="faster-whisper model name")
+    args = ap.parse_args(argv)
+    # Fail fast when the model package is missing, before extracting
+    # anything: a run that silently processes 0 samples is worse
+    # than one that says so up front.
+    if kind == "transcribe":
+        try:
+            import faster_whisper  # noqa: F401
+        except ImportError:
+            print("faster-whisper is not installed: "
+                  "pip install faster-whisper", file=sys.stderr)
+            return 1
+        model_name = args.model
+    else:
+        try:
+            import transformers  # noqa: F401
+            import soundfile  # noqa: F401
+        except ImportError:
+            print("transformers/soundfile are not installed: "
+                  "pip install transformers soundfile", file=sys.stderr)
+            return 1
+        model_name = "large-v3-turbo"
+    db = connect_db(args.db)
+    done, skipped = _ai_pass(db, kind, limit=args.limit,
+                             force=args.force, model_name=model_name)
+    db.close()
+    print(json.dumps({"kind": kind, "done": done, "skipped": skipped},
+                     indent=2))
+    return 0
 
 
 # ---------------------------------------------------------------- search
@@ -1085,6 +1271,8 @@ def main(argv=None):
         return main_search(argv[1:])
     if argv and argv[0] == "regroup":
         return main_regroup(argv[1:])
+    if argv and argv[0] in ("transcribe", "classify"):
+        return main_ai(argv[1:], argv[0])
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("root", help="directory tree of tracker modules "
                                  "(.mod/.xm/.s3m/.it)")

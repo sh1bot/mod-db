@@ -268,6 +268,29 @@ thousands of samples would have dominated the run. Both now load
 once per process and cache the model (verified with a stub
 faster-whisper: 2 calls, 1 model instantiation).
 
+## Transcribing / labelling samples already in the DB
+
+The scan only runs `--transcribe` / `--classify` on samples it is
+indexing for the first time, so a later scan with those flags
+skips already-indexed modules entirely and their samples never
+get transcripts or labels. For that, use the DB-driven pass
+instead — it walks the DB for samples with no result yet for
+that stage, extracts each one's audio (the stored WAV if it
+exists, otherwise re-extracted from its source module), runs
+the model, and commits one sample at a time, so killing it loses
+at most the sample in flight. Re-running it only processes
+samples still missing a result, unless `--force` is given:
+
+```
+python3 mod-sample-db.py transcribe --db mods.db [--limit 50] [--force]
+python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force]
+```
+
+Verified with a stub faster-whisper on a 36-module --no-wav test
+DB (so every sample had to be re-extracted from its source
+module): 5 transcribed, then a second run transcribed the next
+5, not the first 5 again.
+
 ## Known limits
 
 - The waveform fingerprint assumes variants start at the same
