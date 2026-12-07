@@ -473,12 +473,11 @@ def _read_wav_16k(wav_path):
     return pcm.astype(np.float32)
 
 
-def transcribe_file(wav_path, model_name="large-v3-turbo"):
-    """faster-whisper transcription. Returns dict or None if unavailable.
+def _get_whisper(model_name="large-v3-turbo"):
+    """Load (once per process) and return the faster-whisper model.
 
-    The model is loaded once per process and cached in a module
-    global: loading it per sample (the original form of this
-    function) would cost a full model load — seconds, plus GPU
+    Returns None when faster-whisper is not installed.  Loading
+    per sample would cost a full model load — seconds, plus GPU
     memory churn — for every sample, which at thousands of
     samples would dominate the whole run.
     """
@@ -490,18 +489,11 @@ def transcribe_file(wav_path, model_name="large-v3-turbo"):
     if _WHISPER_MODEL is None or _WHISPER_MODEL[0] != model_name:
         _WHISPER_MODEL = (model_name, WhisperModel(
             model_name, device="cuda", compute_type="float16"))
-    model = _WHISPER_MODEL[1]
-    try:
-        audio = _read_wav_16k(wav_path)
-    except Exception:  # noqa: BLE001 - not a WAV we can decode: let
-        # faster-whisper try the path itself (PyAV) as before.
-        audio = wav_path
-    # No sampling_rate argument: WhisperModel.transcribe() does
-    # not accept one (it assumes 16 kHz for ndarray input, which
-    # is what _read_wav_16k produces) — passing it raises
-    # "transcribe() got an unexpected keyword argument
-    # 'sampling_rate'".
-    segments, info = model.transcribe(audio, beam_size=5, vad_filter=True)
+    return _WHISPER_MODEL[1]
+
+
+def _segments_to_result(segments, info, model_name):
+    """faster-whisper segments + info -> the stored result dict."""
     text, logprob = [], 0.0
     n = 0
     for seg in segments:
@@ -515,9 +507,68 @@ def transcribe_file(wav_path, model_name="large-v3-turbo"):
             "no_speech_prob": info.no_speech_prob if hasattr(info, "no_speech_prob") else None}
 
 
+def _transcribe_float16k(audio16k, model_name="large-v3-turbo"):
+    """Run faster-whisper on a float32 [-1, 1] array at 16 kHz.
+
+    Returns the result dict, or None when faster-whisper is not
+    installed.  No sampling_rate argument: transcribe() does
+    not accept one (it assumes 16 kHz for ndarray input) —
+    passing it raises "transcribe() got an unexpected keyword
+    argument 'sampling_rate'".
+    """
+    model = _get_whisper(model_name)
+    if model is None:
+        return None
+    segments, info = model.transcribe(audio16k, beam_size=5,
+                                      vad_filter=True)
+    return _segments_to_result(segments, info, model_name)
+
+
+def transcribe_file(wav_path, model_name="large-v3-turbo"):
+    """faster-whisper transcription of one WAV file.
+
+    Returns dict or None if unavailable.
+    """
+    try:
+        audio = _read_wav_16k(wav_path)
+    except Exception:  # noqa: BLE001 - not a WAV we can decode: let
+        # faster-whisper try the path itself (PyAV) as before.
+        model = _get_whisper(model_name)
+        if model is None:
+            return None
+        segments, info = model.transcribe(wav_path, beam_size=5,
+                                          vad_filter=True)
+        return _segments_to_result(segments, info, model_name)
+    return _transcribe_float16k(audio, model_name)
+
+
+def transcribe_audio(audio, rate, model_name="large-v3-turbo"):
+    """Transcribe in-memory audio (int8 scale) at its native rate.
+
+    The in-memory path the AI pass and the scan use: no temp
+    WAV is written and read back, the array goes straight to
+    the model after resampling to 16 kHz.
+    """
+    x = _resample(_to_unit_float(audio), rate, 16000)
+    return _transcribe_float16k(x, model_name)
+
+
 PANNS_MODEL_NAME = "panns/cnn14-16k"
 CLAP_MODEL_NAME = "laion/clap-htsat-unfused"
 _PANNS_MODEL = None    # (model, labels, device)
+
+def _to_unit_float(audio):
+    """In-memory audio to float32 [-1, 1].
+
+    The rest of this file keeps audio in the int8 scale
+    (write_wav stores data * 256 as int16), so divide by 128.
+    Clipped, as the WAV round-trip would clip it: without the
+    clip an out-of-range value would reach the model louder
+    than the file path ever could.
+    """
+    return np.clip(np.asarray(audio, dtype=np.float32) / 128.0,
+                   -1.0, 1.0)
+
 
 def _resample(audio, src_rate, dst_rate):
     """Linear-interpolation resample of a mono float array.
@@ -533,15 +584,11 @@ def _resample(audio, src_rate, dst_rate):
                      np.arange(len(audio)), audio).astype(audio.dtype)
 
 
-def _classify_panns(wav_path):
-    """PANNs CNN14 (16 kHz variant) AudioSet labels.
+def _get_panns():
+    """Load (once per process) the PANNs CNN14 16 kHz model.
 
-    Returns [(label, score)] top 5, or None.  The model is loaded
-    once per process and cached (see transcribe_file).  The 16 kHz
-    checkpoint (Cnn14_16k_mAP=0.438) is the one trained at the
-    rate closest to MOD samples: an 8,287 Hz sample is upsampled
-    2x, not the ~6x CLAP's 48 kHz demands, and nothing above
-    ~4 kHz exists in it to recover anyway.
+    Returns (model, labels, device), or None when
+    panns-inference/torch is not installed.
     """
     global _PANNS_MODEL
     try:
@@ -577,12 +624,21 @@ def _classify_panns(wav_path):
         if device == "cuda":
             model.to(device)
         _PANNS_MODEL = (model, list(pann_config.labels), device)
-    model, labels, device = _PANNS_MODEL
-    import soundfile as sf
-    audio, sr = sf.read(wav_path)
-    if audio.ndim > 1:  # stereo: downmix to mono
-        audio = audio.mean(axis=1)
-    audio = _resample(np.asarray(audio, dtype=np.float32), sr, 16000)
+    return _PANNS_MODEL
+
+
+def _classify_panns_float(x, sr):
+    """PANNs CNN14 labels for float32 [-1, 1] mono audio at sr.
+
+    Returns [(label, score)] top 5, or None when the packages
+    are not installed.
+    """
+    got = _get_panns()
+    if got is None:
+        return None
+    import torch
+    model, labels, device = got
+    audio = _resample(x, sr, 16000)
     # Cnn14's pooling collapses the time axis: a clip shorter
     # than ~0.35s leaves 0 frames after the conv blocks
     # ("Output size is too small").  Zero-pad short clips to
@@ -597,14 +653,29 @@ def _classify_panns(wav_path):
     return [(labels[i], float(probs[i])) for i in top]
 
 
-def _classify_clap(wav_path, prompts=CLAP_PROMPTS):
-    """LAION CLAP zero-shot labels. Returns [(label, score)] or None.
+def _classify_panns(wav_path):
+    """PANNs CNN14 (16 kHz variant) AudioSet labels for one WAV.
 
-    Kept as the --classify-model clap option: free-text prompts
-    instead of PANNs' fixed 527 AudioSet classes, at the cost of
-    a 48 kHz model (see the 48 kHz resample below) and a heavier
-    model.  The model and processor are loaded once per process
-    and cached (see transcribe_file).
+    Returns [(label, score)] top 5, or None.  The model is loaded
+    once per process and cached (see _get_panns).  The 16 kHz
+    checkpoint (Cnn14_16k_mAP=0.438) is the one trained at the
+    rate closest to MOD samples: an 8,287 Hz sample is upsampled
+    2x, not the ~6x CLAP's 48 kHz demands, and nothing above
+    ~4 kHz exists in it to recover anyway.
+    """
+    import soundfile as sf
+    audio, sr = sf.read(wav_path)
+    if audio.ndim > 1:  # stereo: downmix to mono
+        audio = audio.mean(axis=1)
+    return _classify_panns_float(np.asarray(audio, dtype=np.float32),
+                                 sr)
+
+
+def _get_clap():
+    """Load (once per process) the LAION CLAP model + processor.
+
+    Returns (processor, model), or None when transformers is
+    not installed.
     """
     global _CLAP_MODEL
     try:
@@ -617,26 +688,65 @@ def _classify_clap(wav_path, prompts=CLAP_PROMPTS):
         model = ClapModel.from_pretrained(
             "laion/clap-htsat-unfused").cuda().eval()
         _CLAP_MODEL = (proc, model)
-    proc, model = _CLAP_MODEL
-    import soundfile as sf
-    audio, sr = sf.read(wav_path)
-    if audio.ndim > 1:  # stereo: downmix to mono
-        audio = audio.mean(axis=1)
+    return _CLAP_MODEL
+
+
+def _classify_clap_float(x, sr, prompts=CLAP_PROMPTS):
+    """LAION CLAP zero-shot labels for float32 [-1, 1] audio at sr.
+
+    Returns [(label, score)] top 5, or None when the packages
+    are not installed.
+    """
+    got = _get_clap()
+    if got is None:
+        return None
+    import torch
+    proc, model = got
     # CLAP's feature extractor was trained at 48 kHz and raises
     # (rather than resampling) if the input rate is anything
     # else — e.g. "was trained using a sampling rate of 48000.
     # Please make sure that the provided raw_speech input was
-    # sampled with 48000 and not 8287".  Our WAVs are at the
+    # sampled with 48000 and not 8287".  Our audio is at the
     # sample's own rate (8,287 Hz for MODs, up to 44.1 kHz), so
     # resample to 48 kHz here and tell the processor that rate.
-    if sr != 48000 and len(audio) > 1:
-        audio = _resample(audio, sr, 48000)
+    audio = _resample(x, sr, 48000) if sr != 48000 else x
     inputs = proc(text=prompts, audio=audio, sampling_rate=48000,
                   return_tensors="pt", padding=True).to("cuda")
     with torch.no_grad():
         scores = model(**inputs).logits_per_audio.softmax(dim=-1)[0]
     return sorted(zip(prompts, scores.cpu().tolist()),
                   key=lambda t: -t[1])[:5]
+
+
+def _classify_clap(wav_path, prompts=CLAP_PROMPTS):
+    """LAION CLAP zero-shot labels for one WAV. Returns [(label,
+    score)] or None.
+
+    Kept as the --classify-model clap option: free-text prompts
+    instead of PANNs' fixed 527 AudioSet classes, at the cost of
+    a 48 kHz model (see the 48 kHz resample above) and a heavier
+    model.  The model and processor are loaded once per process
+    and cached (see _get_clap).
+    """
+    import soundfile as sf
+    audio, sr = sf.read(wav_path)
+    if audio.ndim > 1:  # stereo: downmix to mono
+        audio = audio.mean(axis=1)
+    return _classify_clap_float(np.asarray(audio, dtype=np.float32),
+                                sr, prompts)
+
+
+def classify_audio(audio, rate, backend="panns"):
+    """Audio labels for in-memory audio (int8 scale) at its rate.
+
+    The in-memory path the AI pass and the scan use: no temp
+    WAV is written and read back, the array goes straight to
+    the model.  Returns [(label, score)] or None.
+    """
+    x = _to_unit_float(audio)
+    if backend == "clap":
+        return _classify_clap_float(x, rate)
+    return _classify_panns_float(x, rate)
 
 
 def classify_file(wav_path, backend="panns"):
@@ -713,20 +823,44 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     transcripts or labels.  This pass works the other way round —
     it walks the DB, picks the samples with no result yet for
     this stage, extracts each one's audio (stored WAV, else
-    re-extracted from its source module) to a throwaway temp
-    WAV, runs the model, and commits one sample at a time, so
-    killing it loses at most the sample in flight.  Re-running
-    it only processes samples still missing a result, unless
-    --force is given.
+    re-extracted from its source module) in memory, runs the
+    model, and commits one sample at a time, so killing it loses
+    at most the sample in flight.  Re-running it only processes
+    samples still missing a result, unless --force is given.
     Transcribe is deliberately NOT gated on classify results:
     the point of the transcript index is spoken-word search,
     and a classify gate would hide every sample it misjudges.
     Transcribe everything; Whisper's no_speech_prob, stored
     with each transcript, is the speech filter at search time.
+
+    Pipelined: a producer thread extracts the next samples'
+    audio (its own DB connection — SQLite connections are not
+    shared across threads — reading under WAL while this thread
+    writes) into a small bounded queue, while this thread runs
+    the model.  The model call is the GPU work; extraction,
+    file reads and module re-parsing are CPU work, and the two
+    overlap instead of alternating.  Audio is passed to the
+    model in memory (transcribe_audio / classify_audio) — no
+    temp WAV is written and read back per sample.
     Returns (done, skipped) counts.
     """
-    import tempfile
+    import queue
+    import threading
     import time
+
+    def _prefetch(db_path, shas, out_q):
+        pdb = connect_db(db_path)
+        try:
+            for s in shas:
+                try:
+                    got = _extract_sample_audio(pdb, s)
+                except Exception:  # noqa: BLE001 - skip this sample
+                    got = None
+                out_q.put((s, got))
+        finally:
+            pdb.close()
+            out_q.put(None)  # sentinel: no more samples coming
+
     if kind == "transcribe":
         pending = db.execute(
             "SELECT sha256 FROM samples WHERE sha256 NOT IN "
@@ -747,65 +881,76 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         shas = shas[:limit]
     done = skipped = 0
     t0 = time.time()
+    # Prefetch, when the DB is a real file: the producer thread
+    # extracts ahead while this thread runs the model.  For an
+    # in-memory DB there is no path to open a second connection
+    # on, so extraction stays inline (same behaviour, no overlap).
+    db_path = db.execute("PRAGMA database_list").fetchone()[2]
+    prefetch_q = None
+    if db_path:
+        prefetch_q = queue.Queue(maxsize=4)
+        threading.Thread(target=_prefetch,
+                         args=(db_path, shas, prefetch_q),
+                         daemon=True).start()
     for i, sha in enumerate(shas, 1):
         if i % 10 == 0 or i == len(shas):
             print(f"\r[{i}/{len(shas)}] {kind} done={done} "
                   f"skipped={skipped} "
                   f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
                   end="", flush=True)
-        got = _extract_sample_audio(db, sha)
+        if prefetch_q is not None:
+            item = prefetch_q.get()
+            if item is None:  # producer died: stop, do not hang
+                print(f"  prefetch ended early at {sha[:16]}",
+                      file=sys.stderr)
+                break
+            _sha_q, got = item
+            assert _sha_q == sha  # single producer, FIFO order
+        else:
+            got = _extract_sample_audio(db, sha)
         if got is None:
             print(f"  skip {sha[:16]}: audio unavailable", file=sys.stderr)
             skipped += 1
             continue
         audio, rate = got
-        fd, tmp_path = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-        try:
-            write_wav(tmp_path, audio, rate=rate)
-            if kind == "transcribe":
-                r = transcribe_file(tmp_path, model_name=model_name)
-                if r is None:
-                    print("transcribe unavailable: faster-whisper is not "
-                          "installed (pip install faster-whisper)",
-                          file=sys.stderr)
-                    return done, skipped
-                db.execute(
-                    "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
-                    (sha, r["model"], r["language"], r["text"],
-                     r["confidence"], r["no_speech_prob"]))
-            else:
-                try:
-                    labels = classify_file(tmp_path,
-                                           backend=classify_backend)
-                except Exception as e:  # noqa: BLE001 - one bad
-                    # sample (e.g. too short for the network) must
-                    # not abort the whole pass
-                    print(f"  skip {sha[:16]}: classify failed: {e}",
-                          file=sys.stderr)
-                    skipped += 1
-                    continue
-                if labels is None:
-                    print("classify unavailable: "
-                          "panns-inference/torch/soundfile are not installed "
-                          "(pip install panns-inference soundfile) "
-                          "for PANNs, or transformers/soundfile "
-                          "(pip install transformers soundfile) for CLAP",
-                          file=sys.stderr)
-                    return done, skipped
-                db.execute("DELETE FROM labels WHERE sample_sha=? "
-                           "AND model=?", (sha, label_model))
-                for label, score in labels:
-                    db.execute(
-                        "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
-                        (sha, label_model, label, score))
-            _commit_with_retry(db)
-            done += 1
-        finally:
+        if kind == "transcribe":
+            r = transcribe_audio(audio, rate, model_name=model_name)
+            if r is None:
+                print("transcribe unavailable: faster-whisper is not "
+                      "installed (pip install faster-whisper)",
+                      file=sys.stderr)
+                return done, skipped
+            db.execute(
+                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+                (sha, r["model"], r["language"], r["text"],
+                 r["confidence"], r["no_speech_prob"]))
+        else:
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+                labels = classify_audio(audio, rate,
+                                        backend=classify_backend)
+            except Exception as e:  # noqa: BLE001 - one bad
+                # sample (e.g. too short for the network) must
+                # not abort the whole pass
+                print(f"  skip {sha[:16]}: classify failed: {e}",
+                      file=sys.stderr)
+                skipped += 1
+                continue
+            if labels is None:
+                print("classify unavailable: "
+                      "panns-inference/torch/soundfile are not installed "
+                      "(pip install panns-inference soundfile) "
+                      "for PANNs, or transformers/soundfile "
+                      "(pip install transformers soundfile) for CLAP",
+                      file=sys.stderr)
+                return done, skipped
+            db.execute("DELETE FROM labels WHERE sample_sha=? "
+                       "AND model=?", (sha, label_model))
+            for label, score in labels:
+                db.execute(
+                    "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
+                    (sha, label_model, label, score))
+        _commit_with_retry(db)
+        done += 1
     print()
     return done, skipped
 
@@ -1445,46 +1590,41 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 stats["new_samples"] += 1
                 stats["wav_bytes"] += (len(audio) * 2 + 44) if write_audio else 0
                 if do_transcribe or do_classify:
-                    # Transcription/classification need a file on disk.
-                    # With --no-wav, use a throwaway temp WAV, not samples/.
-                    import tempfile
-                    tmp_path = wav_path
-                    if tmp_path is None:
-                        fd, tmp_path = tempfile.mkstemp(suffix=".wav")
-                        os.close(fd)
-                        write_wav(tmp_path, audio, rate=rate)
-                    try:
-                        if do_transcribe:
-                            r = transcribe_file(tmp_path)
-                            if r:
+                    # In-memory: the audio is already here, so the
+                    # models take the array directly — no temp WAV
+                    # is written and read back per sample.  Only
+                    # the model calls are guarded: a DB error must
+                    # still abort the scan.
+                    if do_transcribe:
+                        try:
+                            r = transcribe_audio(audio, rate)
+                        except Exception as e:  # noqa: BLE001
+                            print(f"  transcribe failed for {sha[:16]}: "
+                                  f"{e}", file=sys.stderr)
+                            r = None
+                        if r:
+                            db.execute(
+                                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+                                (sha, r["model"], r["language"], r["text"],
+                                 r["confidence"], r["no_speech_prob"]))
+                    if do_classify:
+                        try:
+                            labels = classify_audio(
+                                audio, rate, backend=classify_backend)
+                        except Exception as e:  # noqa: BLE001
+                            # one bad sample must not abort the scan
+                            print(f"  classify failed for {sha[:16]}: "
+                                  f"{e}", file=sys.stderr)
+                            labels = None
+                        if labels:
+                            label_model = (
+                                CLAP_MODEL_NAME
+                                if classify_backend == "clap"
+                                else PANNS_MODEL_NAME)
+                            for label, score in labels:
                                 db.execute(
-                                    "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
-                                    (sha, r["model"], r["language"], r["text"],
-                                     r["confidence"], r["no_speech_prob"]))
-                        if do_classify:
-                            try:
-                                labels = classify_file(
-                                    tmp_path, backend=classify_backend)
-                            except Exception as e:  # noqa: BLE001
-                                # one bad sample must not abort the scan
-                                print(f"  classify failed for {sha[:16]}: "
-                                      f"{e}", file=sys.stderr)
-                                labels = None
-                            if labels:
-                                label_model = (
-                                    CLAP_MODEL_NAME
-                                    if classify_backend == "clap"
-                                    else PANNS_MODEL_NAME)
-                                for label, score in labels:
-                                    db.execute(
-                                        "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
-                                        (sha, label_model, label, score))
-                    finally:
-                        if wav_path is None and tmp_path:
-                            try:
-                                os.unlink(tmp_path)
-                            except OSError:
-                                pass
+                                    "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
+                                    (sha, label_model, label, score))
             db.execute(
                 "INSERT OR IGNORE INTO occurrences VALUES (NULL,?,?,?,?,?)",
                 (sha, mod_sha, slot, s["name"], s["volume"]))
@@ -1526,7 +1666,7 @@ def main(argv=None):
                     help="directory for extracted WAVs (not needed with --no-wav)")
     ap.add_argument("--no-wav", action="store_true",
                     help="do not write samples/ WAVs: DB, fingerprints and "
-                         "metadata only; audio is re-extracted to a temp file "
+                         "metadata only; audio is re-extracted in memory "
                          "only if --transcribe/--classify need it")
     ap.add_argument("--transcribe", action="store_true")
     ap.add_argument("--classify", action="store_true")

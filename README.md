@@ -116,8 +116,8 @@ Then `samples/` is never created and nothing audio is written. The
 DB still holds everything except the audio itself: hashes,
 fingerprints, names, occurrences, groups, and (if you run those
 stages) transcripts and labels. Transcription/classification still
-work — each sample is extracted to a throwaway temp WAV just for
-that one model call, then deleted. To hear a sample later,
+work — each sample is extracted in memory just for that one model
+call, with no WAV written at all. To hear a sample later,
 re-extract it from its source MOD. Note: a later re-run on the same
 DB skips MODs already recorded, so it will *not* backfill WAVs for
 samples indexed with `--no-wav` — to get WAVs for an existing
@@ -363,6 +363,23 @@ Verified with a stub faster-whisper on a 36-module --no-wav test
 DB (so every sample had to be re-extracted from its source
 module): 5 transcribed, then a second run transcribed the next
 5, not the first 5 again.
+
+**Pipelining:** the pass is not a sequential extract → model →
+commit loop. A producer thread extracts the next samples' audio
+on its own DB connection (SQLite connections are not shared
+across threads; WAL lets it read while the main thread writes)
+into a bounded queue (depth 4), while the main thread runs the
+model. Audio is passed to the model in memory
+(`transcribe_audio` / `classify_audio`) — no temp WAV is
+written and read back per sample, in the pass or in the scan's
+inline stages. Verified with a stub model: with extraction
+at 0.2s/sample and the model at 0.3s/sample, 5 samples took
+1.72s against a 2.50s sequential time (pipelined floor 1.70s),
+so the extraction is fully hidden behind the model. The
+in-memory audio is provably the same as the file path:
+`transcribe_audio` on an array and `transcribe_file` on the
+WAV written from it feed the model arrays differing by at
+most 3e-05 (WAV quantisation).
 
 ## Known limits
 
