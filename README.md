@@ -194,7 +194,14 @@ only the first N modules of the (walked or cached) list, for
 a bounded timing test. Use a throwaway `--db` for it: the
 walk cache still records the full list, and modules past the
 limit are untouched, so a later run without `--limit` picks
-them up.
+them up. Two traps: a bounded run against your real DB
+measures the skip path, not indexing — the first N modules in
+sorted order are already indexed, so it finishes in seconds
+with `mods=0` — and the grouping at the end covers the whole
+DB, not just this run's modules, so a bounded run still pays
+the full grouping cost before it prints anything. `--no-group`
+skips the grouping, for timing runs where grouping is not
+what is being measured.
 Grouping is vectorised (one BLAS product per 256-seed block, not
 a Python double loop): 5,000 samples group in 13.5s on this box,
 with the same 4 true pairs on the real 20-MOD batch. That exact

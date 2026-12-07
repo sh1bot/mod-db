@@ -1999,7 +1999,7 @@ def main_regroup(argv):
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
          near_threshold=0.92, write_audio=True, walk_workers=8,
          walk_cache=None, refresh_walk=False, classify_backend="panns",
-         beam_size=5, vad_filter=True, limit=0):
+         beam_size=5, vad_filter=True, limit=0, no_group=False):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
     db = connect_db(db_path)
@@ -2302,9 +2302,17 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
     stats["wav_bytes_if_written"] = _wav_samples * 2 + stats["unique_exact"] * 44
     # near-duplicate grouping, waveform fingerprint only (see
     # group_samples for why the spectral fingerprint is not used).
-    _t = time.time()
-    _, groups = group_samples(db, near_threshold)
-    _group_s = time.time() - _t
+    # It groups the whole DB, not just this run's modules, so a
+    # bounded timing run (--limit) still pays the full grouping
+    # cost — --no-group skips it, for timing runs where grouping
+    # is not what is being measured.
+    if no_group:
+        groups = []
+        _group_s = 0.0
+    else:
+        _t = time.time()
+        _, groups = group_samples(db, near_threshold)
+        _group_s = time.time() - _t
     stats["near_groups"] = len(groups)
     stats["near_grouped"] = sum(len(m) for _, m in groups if len(m) > 1)
     _loop_s = time.time() - _t0
@@ -2333,6 +2341,8 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
           f"waveform {_wfp_s:.1f}s")
     print(f"  db {_db_s:.1f}s, commit {_commit_s:.1f}s, "
           f"grouping {_group_s:.1f}s, other {_other_s:.1f}s")
+    if no_group:
+        print("  grouping skipped (--no-group)")
     if _model_s > 0:
         print(f"  inline models {_model_s:.1f}s")
     if _wav_s > 0:
@@ -2388,6 +2398,11 @@ def main(argv=None):
                     help="process at most N modules (0 = all): a bounded "
                          "run for timing tests — the walk cache still "
                          "records the full list")
+    ap.add_argument("--no-group", action="store_true",
+                    help="skip the near-duplicate grouping at the end: "
+                         "grouping covers the whole DB, not just this "
+                         "run's modules, so a bounded timing run (--limit) "
+                         "would otherwise pay the full grouping cost")
     args = ap.parse_args(argv)
     if args.out is None and not args.no_wav:
         ap.error("--out is required unless --no-wav is given")
@@ -2402,7 +2417,8 @@ def main(argv=None):
                          walk_workers=args.walk_workers,
                          walk_cache=args.walk_cache,
                          refresh_walk=args.refresh_walk,
-                         limit=args.limit)
+                         limit=args.limit,
+                         no_group=args.no_group)
     print(json.dumps(stats, indent=2))
     for gid, members in groups:
         if len(members) > 1:
