@@ -1108,6 +1108,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     done = skipped = 0
     submitted = 0  # writer jobs submitted (up to 2 per sample)
     acked = 0      # writer jobs acknowledged as committed
+    # Per-stage skips for "both": pending samples that already
+    # had that stage's result, so the stage was not run for
+    # them.  (Single-stage kinds always need their stage, so
+    # these stay 0 there.)
+    skip_t = 0
+    skip_c = 0
     # Jobs still unacknowledged per SHA: a "both" sample counts
     # as done only once both of its jobs are acked.
     pending_acks = {}
@@ -1297,6 +1303,17 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             continue
         audio, rate = got
         audio_s = len(audio) / max(rate, 1)
+        # Stage skips are counted here, once the audio is known
+        # to be available: a sample with no audio is `skipped`,
+        # not a stage skip.  Only "both" has skips — for a
+        # single-stage kind the other stage is not part of the
+        # job at all (its flag is a constant False, which must
+        # not be counted as a skip).
+        if kind == "both":
+            if not need_t:
+                skip_t += 1
+            if not need_c:
+                skip_c += 1
         # Jobs for this sample: one per stage that ran (up to
         # two for "both").  They are submitted together below,
         # so a sample counts as done once all of them commit.
@@ -1318,7 +1335,8 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
                     queue_wait_s, db_s, writer_wait_s,
-                    n_samples=n_samples, model_by_kind=model_by_kind)
+                    n_samples=n_samples, model_by_kind=model_by_kind,
+                    skip_t=skip_t, skip_c=skip_c)
             jobs.append(("transcribe", sha, r))
             did_any = True
         if need_c:
@@ -1351,7 +1369,8 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
                     queue_wait_s, db_s, writer_wait_s,
-                    n_samples=n_samples, model_by_kind=model_by_kind)
+                    n_samples=n_samples, model_by_kind=model_by_kind,
+                    skip_t=skip_t, skip_c=skip_c)
             else:
                 t_cls = time.time() - t_m
                 model_times.append((t_cls, sha, audio_s))
@@ -1393,14 +1412,16 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     timing = _timing_summary(time.time() - t0, extract_s, commit_s,
                              model_times, queue_wait_s, db_s,
                              writer_wait_s, n_samples=n_samples,
-                             model_by_kind=model_by_kind)
+                             model_by_kind=model_by_kind,
+                             skip_t=skip_t, skip_c=skip_c)
     print(timing["text"])
     return done, skipped, timing
 
 
 def _timing_summary(wall_s, extract_s, commit_s, model_times,
                     queue_wait_s=0.0, db_s=0.0, writer_wait_s=0.0,
-                    n_samples=None, model_by_kind=None):
+                    n_samples=None, model_by_kind=None,
+                    skip_t=0, skip_c=0):
     """Timing breakdown for an _ai_pass run, as text + JSON-able dict.
 
     model_times is [(seconds, sha, audio seconds)] per model
@@ -1424,7 +1445,12 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
     the sample count for the "for N samples" line — for "both"
     it differs from len(model_times), which counts stage calls
     (two per sample); model_by_kind splits the model total per
-    stage when both stages ran.
+    stage when both stages ran; skip_t/skip_c are the per-stage
+    skips for "both" — pending samples that already had that
+    stage's result, so the stage was not run for them.  Without
+    those numbers a classify-only batch reads as a full "both"
+    batch at a flattering samples/s, so they are reported in
+    the summary whenever either is non-zero.
     """
     n = n_samples if n_samples is not None else len(model_times)
     model_s = sum(t for t, _, _ in model_times)
@@ -1445,6 +1471,19 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
         lines.append(
             f"  transcribe model {model_by_kind['transcribe']:.1f}s, "
             f"classify model {model_by_kind['classify']:.1f}s")
+    if skip_t or skip_c:
+        parts = []
+        if skip_t:
+            parts.append(
+                f"transcribe skipped for {skip_t} "
+                f"sample{'s' if skip_t != 1 else ''} "
+                "(already had transcripts)")
+        if skip_c:
+            parts.append(
+                f"classify skipped for {skip_c} "
+                f"sample{'s' if skip_c != 1 else ''} "
+                "(already had labels)")
+        lines.append("  stage skips: " + "; ".join(parts))
     lines += [
         f"  extract {extract_s:.1f}s total "
         f"({'overlapped with model' if extract_s < wall_s else 'inline, adds to wall time'}), "
@@ -1481,6 +1520,9 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
     if split:
         out["transcribe_s"] = round(model_by_kind["transcribe"], 2)
         out["classify_s"] = round(model_by_kind["classify"], 2)
+    if skip_t or skip_c:
+        out["skip_transcribe"] = skip_t
+        out["skip_classify"] = skip_c
     return out
 
 

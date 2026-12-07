@@ -420,7 +420,10 @@ time), total commit time, total DB-write time (INSERTs/
 DELETEs, excluding the commit), and the 5 slowest samples with
 their audio length — so a slow run can be told apart into
 model-bound, long-sample-bound, or overhead-bound at a
-glance.
+glance. For `both` it also reports per-stage skips — how many
+pending samples already had a transcript or labels, so that
+stage was not run for them — so a classify-only batch does not
+read as a full `both` batch at a flattering samples/s.
 
 **Module-ordered pass:** pending samples are processed
 grouped by source module, and parsed modules are cached
