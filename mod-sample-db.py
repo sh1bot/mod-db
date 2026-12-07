@@ -2113,6 +2113,35 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
              "unique_exact": 0, "new_samples": 0, "wav_bytes": 0}
     import time
     _t0 = time.time()
+    _walk_s = _t0 - _w0
+    # Timing breakdown, the same treatment as the AI pass: the
+    # scan's wall is split into disjoint buckets so a slow scan
+    # can be told apart into read-bound, parse-bound,
+    # fingerprint-bound or DB-bound instead of guessed at.
+    # lookup_s is the stat + file_index/mods lookups that decide
+    # whether a module is skipped; read_s the file read + SHA-256
+    # (+ file_index write); fp_s/wfp_s split the two fingerprints,
+    # so the spectral fingerprint's cost — computed for every new
+    # sample but used by neither grouping nor search — is visible
+    # on its own line.  db_s covers the remaining DB calls (mods /
+    # samples / occurrences / transcripts / labels) via the
+    # _db_execute helper below; the lookup-phase DB calls are
+    # timed inside lookup_s/read_s instead, so no second is
+    # counted twice.  The residual ("other") is loop overhead:
+    # progress printing, unlooped()/hashing per sample, failed
+    # parses, empty slots.
+    _lookup_s = _read_s = _parse_s = 0.0
+    _fp_s = _wfp_s = 0.0
+    _db_s = _commit_s = _model_s = _wav_s = 0.0
+
+    def _db_execute(*a, **k):
+        nonlocal _db_s
+        _t = time.time()
+        try:
+            return db.execute(*a, **k)
+        finally:
+            _db_s += time.time() - _t
+
     _last_tick = 0.0
     _total = len(mod_files)
     for _i, path in enumerate(mod_files, 1):
@@ -2127,6 +2156,8 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                   end="", flush=True)
         # Reuse the file_index memo when size+mtime are unchanged:
         # otherwise hash the file (and record it for next time).
+        _t = time.time()
+        _t_read = 0.0
         _st = None
         try:
             _st = os.stat(path)
@@ -2138,16 +2169,22 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         except OSError:
             mod_sha = None
         if mod_sha is None:
+            _tr = time.time()
             with open(path, "rb") as f:
                 mod_sha = hashlib.sha256(f.read()).hexdigest()
             if _st is not None:
                 db.execute(
                     "INSERT OR REPLACE INTO file_index VALUES (?,?,?,?)",
                     (path, mod_sha, _st.st_size, _st.st_mtime))
-        if db.execute("SELECT 1 FROM mods WHERE mod_sha=?",
-                      (mod_sha,)).fetchone():
+            _t_read = time.time() - _tr
+            _read_s += _t_read
+        _in_db = db.execute("SELECT 1 FROM mods WHERE mod_sha=?",
+                            (mod_sha,)).fetchone()
+        _lookup_s += time.time() - _t - _t_read
+        if _in_db:
             stats["mods_skipped"] += 1
             continue
+        _t = time.time()
         try:
             ext = os.path.splitext(path)[1].lower()
             if ext == ".mod":
@@ -2162,8 +2199,9 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         except Exception as e:  # noqa: BLE001 - report and move on
             print(f"  skip {path}: {e}", file=sys.stderr)
             continue
-        db.execute("INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
-                   (mod_sha, path, song_name))
+        _parse_s += time.time() - _t
+        _db_execute("INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
+                    (mod_sha, path, song_name))
         stats["mods"] += 1
         for slot, s in enumerate(samples):
             stats["slots"] += 1
@@ -2172,18 +2210,24 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 continue
             raw = s.get("hash_bytes") or s["data"].astype(np.int8).tobytes()
             sha = hashlib.sha256(raw).hexdigest()
-            if not db.execute("SELECT 1 FROM samples WHERE sha256=?",
-                              (sha,)).fetchone():
+            if not _db_execute("SELECT 1 FROM samples WHERE sha256=?",
+                               (sha,)).fetchone():
                 audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
                 rate = int(s.get("rate") or NOMINAL_RATE)
+                _t = time.time()
                 fp = fingerprint(audio, src_rate=rate)
+                _fp_s += time.time() - _t
+                _t = time.time()
                 wfp = waveform_fingerprint(audio, src_rate=rate)
+                _wfp_s += time.time() - _t
                 if write_audio:
                     wav_path = os.path.join(out_dir, f"{sha[:16]}.wav")
+                    _t = time.time()
                     write_wav(wav_path, audio, rate=rate)
+                    _wav_s += time.time() - _t
                 else:
                     wav_path = None
-                db.execute(
+                _db_execute(
                     "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?)",
                     (sha, fp.tobytes(), wfp.tobytes(), len(raw), len(audio),
                      s["loop_start"], s["loop_len"], wav_path))
@@ -2197,22 +2241,26 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                     # still abort the scan.
                     if do_transcribe:
                         try:
+                            _t = time.time()
                             r = transcribe_audio(audio, rate,
                                                  beam_size=beam_size,
                                                  vad_filter=vad_filter)
+                            _model_s += time.time() - _t
                         except Exception as e:  # noqa: BLE001
                             print(f"  transcribe failed for {sha[:16]}: "
                                   f"{e}", file=sys.stderr)
                             r = None
                         if r:
-                            db.execute(
+                            _db_execute(
                                 "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
                                 (sha, r["model"], r["language"], r["text"],
                                  r["confidence"], r["no_speech_prob"]))
                     if do_classify:
                         try:
+                            _t = time.time()
                             labels = classify_audio(
                                 audio, rate, backend=classify_backend)
+                            _model_s += time.time() - _t
                         except Exception as e:  # noqa: BLE001
                             # one bad sample must not abort the scan
                             print(f"  classify failed for {sha[:16]}: "
@@ -2224,13 +2272,15 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                                 if classify_backend == "clap"
                                 else PANNS_MODEL_NAME)
                             for label, score in labels:
-                                db.execute(
+                                _db_execute(
                                     "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
                                     (sha, label_model, label, score))
-            db.execute(
+            _db_execute(
                 "INSERT OR IGNORE INTO occurrences VALUES (NULL,?,?,?,?,?)",
                 (sha, mod_sha, slot, s["name"], s["volume"]))
+        _t = time.time()
         _commit_with_retry(db)
+        _commit_s += time.time() - _t
     print()  # terminate the \r progress line before the summary
     stats["unique_exact"] = db.execute(
         "SELECT COUNT(*) FROM samples").fetchone()[0]
@@ -2245,9 +2295,41 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
     stats["wav_bytes_if_written"] = _wav_samples * 2 + stats["unique_exact"] * 44
     # near-duplicate grouping, waveform fingerprint only (see
     # group_samples for why the spectral fingerprint is not used).
+    _t = time.time()
     _, groups = group_samples(db, near_threshold)
+    _group_s = time.time() - _t
     stats["near_groups"] = len(groups)
     stats["near_grouped"] = sum(len(m) for _, m in groups if len(m) > 1)
+    _loop_s = time.time() - _t0
+    _other_s = max(_loop_s - _lookup_s - _read_s - _parse_s - _fp_s
+                   - _wfp_s - _db_s - _commit_s - _model_s - _wav_s, 0.0)
+    stats["timing"] = {
+        "walk_s": round(_walk_s, 2),
+        "lookup_s": round(_lookup_s, 2),
+        "read_s": round(_read_s, 2),
+        "parse_s": round(_parse_s, 2),
+        "fingerprint_s": round(_fp_s, 2),
+        "waveform_s": round(_wfp_s, 2),
+        "db_s": round(_db_s, 2),
+        "commit_s": round(_commit_s, 2),
+        "model_s": round(_model_s, 2),
+        "wav_s": round(_wav_s, 2),
+        "group_s": round(_group_s, 2),
+        "other_s": round(_other_s, 2),
+        "loop_s": round(_loop_s, 2),
+    }
+    print(f"scan timing: walk {_walk_s:.1f}s, loop {_loop_s:.1f}s for "
+          f"{_total} modules ({_total / max(_loop_s, 0.1):.1f}/s)")
+    print(f"  read {_read_s:.1f}s, lookup {_lookup_s:.1f}s, "
+          f"parse {_parse_s:.1f}s")
+    print(f"  fingerprint (spectral) {_fp_s:.1f}s, "
+          f"waveform {_wfp_s:.1f}s")
+    print(f"  db {_db_s:.1f}s, commit {_commit_s:.1f}s, "
+          f"grouping {_group_s:.1f}s, other {_other_s:.1f}s")
+    if _model_s > 0:
+        print(f"  inline models {_model_s:.1f}s")
+    if _wav_s > 0:
+        print(f"  wav writes {_wav_s:.1f}s")
     db.close()
     return stats, groups
 

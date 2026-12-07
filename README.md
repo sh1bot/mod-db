@@ -175,7 +175,19 @@ parallel listings hide most of that latency. A native rewrite of
 the walk alone would gain almost nothing — Python's `os.scandir`
 is already a C call — parallelism is the fix, in either language.
 The second covers the scan, and the third the near-duplicate
-grouping pass that runs after it.
+grouping pass that runs after it. The scan also prints a timing
+breakdown at the end (and the same numbers under `timing` in the
+JSON stats): walk, read (file read + SHA-256), lookup (the
+stat + file_index/mods checks that decide whether a module is
+skipped), parse, the two fingerprints separately (spectral and
+waveform), DB, commit, grouping, and a residual "other" for
+loop overhead — so a slow scan can be told apart into
+read-bound, parse-bound, fingerprint-bound or DB-bound instead
+of guessed at. Locally the fingerprints dominate (about 0.5s of
+a 0.7s loop for 20 MODs); on slow storage the reads do, which
+is why the two fingerprints are timed separately: the spectral
+one is computed for every new sample but used by neither
+grouping nor search, so its cost is visible on its own line.
 Grouping is vectorised (one BLAS product per 256-seed block, not
 a Python double loop): 5,000 samples group in 13.5s on this box,
 with the same 4 true pairs on the real 20-MOD batch. That exact
