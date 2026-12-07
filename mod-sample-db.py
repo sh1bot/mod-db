@@ -1999,7 +1999,7 @@ def main_regroup(argv):
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
          near_threshold=0.92, write_audio=True, walk_workers=8,
          walk_cache=None, refresh_walk=False, classify_backend="panns",
-         beam_size=5, vad_filter=True):
+         beam_size=5, vad_filter=True, limit=0):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
     db = connect_db(db_path)
@@ -2109,6 +2109,13 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         #  installed, otherwise skipped with a note.  Other tracker
         #  formats — OctaMED .okt/.med, .stm, etc. — are not collected
         #  at all: see the module docstring.)
+    if limit:
+        # A bounded run, for timing tests: process only the first
+        # N modules of the (walked or cached) list.  The walk
+        # cache still records the full list, and modules past the
+        # limit are untouched — a later run without --limit picks
+        # them up.  0 (the default) means no limit.
+        mod_files = mod_files[:limit]
     stats = {"mods": 0, "mods_skipped": 0, "slots": 0, "empty_slots": 0,
              "unique_exact": 0, "new_samples": 0, "wav_bytes": 0}
     import time
@@ -2377,6 +2384,10 @@ def main(argv=None):
                          "not in it; use --refresh-walk to re-walk)")
     ap.add_argument("--refresh-walk", action="store_true",
                     help="ignore --walk-cache and re-walk, overwriting it")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="process at most N modules (0 = all): a bounded "
+                         "run for timing tests — the walk cache still "
+                         "records the full list")
     args = ap.parse_args(argv)
     if args.out is None and not args.no_wav:
         ap.error("--out is required unless --no-wav is given")
@@ -2390,7 +2401,8 @@ def main(argv=None):
                          write_audio=not args.no_wav,
                          walk_workers=args.walk_workers,
                          walk_cache=args.walk_cache,
-                         refresh_walk=args.refresh_walk)
+                         refresh_walk=args.refresh_walk,
+                         limit=args.limit)
     print(json.dumps(stats, indent=2))
     for gid, members in groups:
         if len(members) > 1:

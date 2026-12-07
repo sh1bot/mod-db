@@ -188,6 +188,13 @@ a 0.7s loop for 20 MODs); on slow storage the reads do, which
 is why the two fingerprints are timed separately: the spectral
 one is computed for every new sample but used by neither
 grouping nor search, so its cost is visible on its own line.
+The timing prints only at the end of the scan, so a long run
+gives you nothing until it finishes — `--limit N` processes
+only the first N modules of the (walked or cached) list, for
+a bounded timing test. Use a throwaway `--db` for it: the
+walk cache still records the full list, and modules past the
+limit are untouched, so a later run without `--limit` picks
+them up.
 Grouping is vectorised (one BLAS product per 256-seed block, not
 a Python double loop): 5,000 samples group in 13.5s on this box,
 with the same 4 true pairs on the real 20-MOD batch. That exact
