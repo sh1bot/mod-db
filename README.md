@@ -343,7 +343,36 @@ samples still missing a result, unless `--force` is given:
 ```
 python3 mod-sample-db.py transcribe --db mods.db [--limit 50] [--force]
 python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force] [--model pann|clap]
+python3 mod-sample-db.py both --db mods.db [--limit 50] [--force] [--classify-model pann|clap]
 ```
+
+**Combined pass (`both`):** one walk over the pending samples,
+one extraction per sample, both models loaded at once (Whisper
+large-v3-turbo ~2–2.5 GB in FP16, PANNs CNN14 under 1 GB — about
+3 GB together on a 24 GB card) and run on the same in-memory
+audio, instead of two passes each re-reading every module. A
+sample missing only one stage runs only that one, so `both` is
+also the catch-up for a half-finished backlog. `done` counts
+samples, not stage results, and the timing summary splits the
+model total per stage (`transcribe model …s, classify model …s`).
+Verified with stub models on a 299-sample test DB seeded with
+mixed states (5 samples with both stages, 2 labels-only, 1
+transcript-only): `both` did exactly the 294 pending samples,
+293 transcribe calls and 292 classify calls, ending with all
+299 samples having both stages.
+
+**Faster transcription (`--beam-size 1 --no-vad`):** available
+on `transcribe`, `both`, and the scan's `--transcribe`. Beam 1
+is greedy decoding — much less decoder work per token than the
+default beam 5, at a small accuracy cost. `--no-vad` skips
+Silero VAD, so each sample is one transcribe call over the
+whole clip instead of one per speech chunk — faster, but more
+hallucinated text on pure music or silence (the stored
+`no_speech_prob` is the filter for that at search time).
+Defaults are unchanged (beam 5, VAD on); pass the flags when
+you want the speed. Verified with a stub that records the
+kwargs: `--beam-size 1 --no-vad` reaches the model as
+`beam_size=1, vad_filter=False`, and the defaults as 5/True.
 
 **Running it in parallel with the scan:** yes — that is what it
 is for. Run the scan in one terminal and the transcribe/classify

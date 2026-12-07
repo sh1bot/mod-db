@@ -86,6 +86,14 @@ Usage:
   # --transcribe would skip already-indexed modules entirely):
   python3 mod-sample-db.py transcribe --db mods.db [--limit 50]
   python3 mod-sample-db.py classify --db mods.db [--limit 50]
+  # both stages in one pass, one extraction per sample, both
+  # models loaded at once (~3 GB VRAM together): a sample
+  # missing only one stage runs only that one:
+  python3 mod-sample-db.py both --db mods.db [--limit 50]
+  # faster transcription: greedy decoding and no VAD
+  # (--beam-size 1 --no-vad), available on transcribe, both,
+  # and the scan's --transcribe; see _transcribe_float16k for
+  # the accuracy trade-off.
 
 Storage is one SQLite file (the --db) plus one WAV per unique sample
 in --out, named <sha256[:16]>.wav.  The DB holds the relational part
@@ -508,24 +516,34 @@ def _segments_to_result(segments, info, model_name):
             "no_speech_prob": info.no_speech_prob if hasattr(info, "no_speech_prob") else None}
 
 
-def _transcribe_float16k(audio16k, model_name="large-v3-turbo"):
+def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
+                         beam_size=5, vad_filter=True):
     """Run faster-whisper on a float32 [-1, 1] array at 16 kHz.
 
     Returns the result dict, or None when faster-whisper is not
     installed.  No sampling_rate argument: transcribe() does
     not accept one (it assumes 16 kHz for ndarray input) —
     passing it raises "transcribe() got an unexpected keyword
-    argument 'sampling_rate'".
+    argument 'sampling_rate'".  beam_size=1 is greedy decoding:
+    much less decoder work per token than the default beam 5,
+    at a small accuracy cost — for a keyword-search index over
+    short samples that trade is usually worth it.  vad_filter
+    runs Silero VAD on the CPU and transcribes each speech
+    chunk separately; False means one call over the whole clip,
+    which is faster but hallucinates more text on pure music or
+    silence (the stored no_speech_prob is the filter for that
+    at search time).
     """
     model = _get_whisper(model_name)
     if model is None:
         return None
-    segments, info = model.transcribe(audio16k, beam_size=5,
-                                      vad_filter=True)
+    segments, info = model.transcribe(audio16k, beam_size=beam_size,
+                                      vad_filter=vad_filter)
     return _segments_to_result(segments, info, model_name)
 
 
-def transcribe_file(wav_path, model_name="large-v3-turbo"):
+def transcribe_file(wav_path, model_name="large-v3-turbo",
+                    beam_size=5, vad_filter=True):
     """faster-whisper transcription of one WAV file.
 
     Returns dict or None if unavailable.
@@ -537,13 +555,14 @@ def transcribe_file(wav_path, model_name="large-v3-turbo"):
         model = _get_whisper(model_name)
         if model is None:
             return None
-        segments, info = model.transcribe(wav_path, beam_size=5,
-                                          vad_filter=True)
+        segments, info = model.transcribe(wav_path, beam_size=beam_size,
+                                          vad_filter=vad_filter)
         return _segments_to_result(segments, info, model_name)
-    return _transcribe_float16k(audio, model_name)
+    return _transcribe_float16k(audio, model_name, beam_size, vad_filter)
 
 
-def transcribe_audio(audio, rate, model_name="large-v3-turbo"):
+def transcribe_audio(audio, rate, model_name="large-v3-turbo",
+                     beam_size=5, vad_filter=True):
     """Transcribe in-memory audio (int8 scale) at its native rate.
 
     The in-memory path the AI pass and the scan use: no temp
@@ -551,7 +570,7 @@ def transcribe_audio(audio, rate, model_name="large-v3-turbo"):
     the model after resampling to 16 kHz.
     """
     x = _resample(_to_unit_float(audio), rate, 16000)
-    return _transcribe_float16k(x, model_name)
+    return _transcribe_float16k(x, model_name, beam_size, vad_filter)
 
 
 PANNS_MODEL_NAME = "panns/cnn14-16k"
@@ -845,8 +864,17 @@ def _extract_sample_audio(db, sample_sha, module_cache=None):
 
 
 def _pending_shas(db, kind, force=False, label_model=None):
-    """SHAs still missing a result for this AI stage, ordered by
-    source module.
+    """(SHA, needs transcript, needs labels) still missing a
+    result, ordered by source module.
+
+    kind is "transcribe", "classify" or "both".  For the
+    single-stage kinds the flags are constants (the pending
+    sample needs exactly that stage); for "both" a sample is
+    pending when it is missing either stage, and the flags say
+    which ones so the pass runs only the missing stage(s) —
+    a sample that already has a transcript gets classified
+    only, not re-transcribed.  With --force every sample is
+    pending and both flags are set.
 
     The order matters for extraction cost: _extract_sample_audio
     re-parses a sample's source module, so processing all of one
@@ -859,15 +887,32 @@ def _pending_shas(db, kind, force=False, label_model=None):
     the pass is still deterministic.
     """
     if kind == "transcribe":
+        cols = "s.sha256, 1 AS need_t, 0 AS need_c"
         where = ("s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
                  if not force else "1")
         params = ()
-    else:
+    elif kind == "classify":
+        cols = "s.sha256, 0 AS need_t, 1 AS need_c"
         where = ("s.sha256 NOT IN (SELECT sample_sha FROM labels "
                  "WHERE model=?)" if not force else "1")
         params = (label_model,) if not force else ()
-    return [r[0] for r in db.execute(
-        "SELECT s.sha256 FROM samples s "
+    else:  # "both": missing either stage
+        if force:
+            cols = "s.sha256, 1 AS need_t, 1 AS need_c"
+            where = "1"
+            params = ()
+        else:
+            cols = ("s.sha256, "
+                    "(s.sha256 NOT IN (SELECT sample_sha FROM transcripts))"
+                    " AS need_t, "
+                    "(s.sha256 NOT IN (SELECT sample_sha FROM labels "
+                    "WHERE model=?)) AS need_c")
+            where = ("(s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
+                     " OR s.sha256 NOT IN (SELECT sample_sha FROM labels "
+                     "WHERE model=?))")
+            params = (label_model, label_model)
+    return [(r[0], bool(r[1]), bool(r[2])) for r in db.execute(
+        f"SELECT {cols} FROM samples s "
         "LEFT JOIN (SELECT sample_sha, MIN(id) AS fid FROM occurrences "
         "           GROUP BY sample_sha) f ON f.sample_sha = s.sha256 "
         "LEFT JOIN occurrences o ON o.id = f.fid "
@@ -901,25 +946,39 @@ def _write_result(conn, kind, sha, payload, label_model):
 
 
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
-             classify_backend="panns"):
-    """Run one AI stage over samples already in the DB.
+             classify_backend="panns", beam_size=5, vad_filter=True):
+    """Run one AI stage — or both at once — over samples already
+    in the DB.
 
-    kind is "transcribe" or "classify".  This is the pass the
-    inline scan stages cannot do: the scan only runs the models
-    on samples it is indexing for the first time, so modules
-    already in the DB are skipped and their samples never get
-    transcripts or labels.  This pass works the other way round —
-    it walks the DB, picks the samples with no result yet for
-    this stage, extracts each one's audio (stored WAV, else
-    re-extracted from its source module) in memory, runs the
-    model, and commits one sample at a time, so killing it loses
-    at most the sample in flight.  Re-running it only processes
-    samples still missing a result, unless --force is given.
-    Transcribe is deliberately NOT gated on classify results:
-    the point of the transcript index is spoken-word search,
-    and a classify gate would hide every sample it misjudges.
-    Transcribe everything; Whisper's no_speech_prob, stored
-    with each transcript, is the speech filter at search time.
+    kind is "transcribe", "classify" or "both".  This is the pass
+    the inline scan stages cannot do: the scan only runs the
+    models on samples it is indexing for the first time, so
+    modules already in the DB are skipped and their samples
+    never get transcripts or labels.  This pass works the other
+    way round — it walks the DB, picks the samples with no
+    result yet for this stage, extracts each one's audio (stored
+    WAV, else re-extracted from its source module) in memory,
+    runs the model, and commits one sample at a time, so killing
+    it loses at most the sample in flight.  Re-running it only
+    processes samples still missing a result, unless --force is
+    given.  Transcribe is deliberately NOT gated on classify
+    results: the point of the transcript index is spoken-word
+    search, and a classify gate would hide every sample it
+    misjudges.  Transcribe everything; Whisper's no_speech_prob,
+    stored with each transcript, is the speech filter at search
+    time.
+
+    kind "both" runs both stages on each pending sample from a
+    single extraction: the module is read once and both models
+    run on the same in-memory audio, instead of two passes
+    each re-reading every module.  Both models are loaded at
+    once — Whisper large-v3-turbo ~2-2.5 GB in FP16, PANNs
+    CNN14 under 1 GB, ~3 GB total on a 24 GB card — so the
+    second stage costs no extra I/O and no second model load.
+    A sample missing only one stage runs only that one.
+    beam_size/vad_filter are the transcribe speed knobs
+    (see _transcribe_float16k): beam 1 is greedy, no-VAD is
+    one call over the whole clip.
 
     Pipelined: a producer thread extracts the next samples'
     audio (its own DB connection — SQLite connections are not
@@ -942,12 +1001,13 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     holds the write lock for a whole module at a time, so a
     single INSERT here can take ~0.5s waiting on the lock.
     The writer commits per sample, as before.  `done` counts
-    results the writer has committed (acknowledged back over
-    a second queue), so a kill loses at most the results still
-    queued (bounded by the queue size) and a re-run redoes
-    exactly the samples still missing a result.  For an
-    in-memory DB there is no path for a second connection, so
-    writes stay inline on this thread.
+    samples whose results are all committed (acknowledged back
+    over a second queue) — for "both" a sample submits two
+    jobs and counts once both are acked — so a kill loses at
+    most the results still queued (bounded by the queue size)
+    and a re-run redoes exactly the samples still missing a
+    result.  For an in-memory DB there is no path for a second
+    connection, so writes stay inline on this thread.
     Returns (done, skipped, timing) counts and the timing
     breakdown dict from _timing_summary.
     """
@@ -977,12 +1037,18 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     else:
         label_model = (CLAP_MODEL_NAME if classify_backend == "clap"
                        else PANNS_MODEL_NAME)
-    shas = _pending_shas(db, kind, force=force,
-                         label_model=label_model)
+    pending = _pending_shas(db, kind, force=force,
+                            label_model=label_model)
     if limit:
-        shas = shas[:limit]
+        pending = pending[:limit]
+    shas = [p[0] for p in pending]
     done = skipped = 0
-    submitted = 0
+    submitted = 0  # writer jobs submitted (up to 2 per sample)
+    acked = 0      # writer jobs acknowledged as committed
+    # Jobs still unacknowledged per SHA: a "both" sample counts
+    # as done only once both of its jobs are acked.
+    pending_acks = {}
+    model_by_kind = {"transcribe": 0.0, "classify": 0.0}
     t0 = time.time()
     # Timing breakdown (see the summary printed at the end):
     # extract_s is total extraction time, measured in the
@@ -993,7 +1059,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     # writer_wait_s is the time this thread spent blocked
     # handing a result to the writer (queue full); model_times
     # holds (seconds, sha, audio seconds) per model call, so
-    # the slowest samples can be named; db_s is the time in
+    # the slowest samples can be named — for "both" there are
+    # two entries per sample, one per stage, and model_by_kind
+    # splits the model total per stage (the summary's single
+    # model total mixes them); the first call is the transcribe
+    # load, the classify load appears as one slow steady-state
+    # entry; db_s is the time in
     # the per-sample INSERT/DELETE statements (the writes
     # themselves, excluding the commit) and commit_s the total
     # time in _commit_with_retry — both measured in the writer
@@ -1101,24 +1172,31 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             return True
 
     def _drain_acks():
-        nonlocal done
+        nonlocal done, acked
         while True:
             try:
-                ack_q.get_nowait()
+                ack_sha = ack_q.get_nowait()
             except queue.Empty:
                 return
-            done += 1
+            acked += 1
+            pending_acks[ack_sha] -= 1
+            if pending_acks[ack_sha] == 0:
+                del pending_acks[ack_sha]
+                done += 1
 
     def _write_inline(kind_, sha_, payload_):
-        """One result's writes + commit, on this thread."""
-        nonlocal db_s, commit_s, done
+        """One result's writes + commit, on this thread.
+
+        Does not count done: the caller counts a sample once,
+        after all of its jobs are written inline.
+        """
+        nonlocal db_s, commit_s
         t_db = time.time()
         _write_result(db, kind_, sha_, payload_, label_model)
         db_s += time.time() - t_db
         t_c = time.time()
         _commit_with_retry(db)
         commit_s += time.time() - t_c
-        done += 1
 
     if db_path:
         write_q = queue.Queue(maxsize=32)
@@ -1128,9 +1206,10 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             args=(db_path, write_q, ack_q, writer_state),
             daemon=True)
         writer_thread.start()
-    for i, sha in enumerate(shas, 1):
-        if i % 10 == 0 or i == len(shas):
-            print(f"\r[{i}/{len(shas)}] {kind} done={done} "
+    n_samples = 0  # samples where at least one stage ran
+    for i, (sha, need_t, need_c) in enumerate(pending, 1):
+        if i % 10 == 0 or i == len(pending):
+            print(f"\r[{i}/{len(pending)}] {kind} done={done} "
                   f"skipped={skipped} "
                   f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
                   end="", flush=True)
@@ -1155,10 +1234,19 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             continue
         audio, rate = got
         audio_s = len(audio) / max(rate, 1)
-        if kind == "transcribe":
+        # Jobs for this sample: one per stage that ran (up to
+        # two for "both").  They are submitted together below,
+        # so a sample counts as done once all of them commit.
+        jobs = []
+        did_any = False
+        if need_t:
             t_m = time.time()
-            r = transcribe_audio(audio, rate, model_name=model_name)
-            model_times.append((time.time() - t_m, sha, audio_s))
+            r = transcribe_audio(audio, rate, model_name=model_name,
+                                 beam_size=beam_size,
+                                 vad_filter=vad_filter)
+            t_trans = time.time() - t_m
+            model_times.append((t_trans, sha, audio_s))
+            model_by_kind["transcribe"] += t_trans
             if r is None:
                 print("transcribe unavailable: faster-whisper is not "
                       "installed (pip install faster-whisper)",
@@ -1166,18 +1254,13 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 _shutdown_writer()
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
-                    queue_wait_s, db_s, writer_wait_s)
-            if write_q is not None:
-                if not _submit(("transcribe", sha, r)):
-                    print("  writer stopped early: "
-                          f"{writer_state['error']}", file=sys.stderr)
-                    break
-                submitted += 1
-                _drain_acks()
-            else:
-                _write_inline("transcribe", sha, r)
-        else:
+                    queue_wait_s, db_s, writer_wait_s,
+                    n_samples=n_samples, model_by_kind=model_by_kind)
+            jobs.append(("transcribe", sha, r))
+            did_any = True
+        if need_c:
             t_m = time.time()
+            cls_failed = False
             try:
                 labels = classify_audio(audio, rate,
                                         backend=classify_backend)
@@ -1186,10 +1269,15 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 # not abort the whole pass
                 print(f"  skip {sha[:16]}: classify failed: {e}",
                       file=sys.stderr)
-                skipped += 1
-                continue
-            model_times.append((time.time() - t_m, sha, audio_s))
-            if labels is None:
+                cls_failed = True
+            if cls_failed:
+                # The transcribe job (if any) still goes through
+                # below; only a sample with nothing at all counts
+                # as skipped.
+                if not did_any:
+                    skipped += 1
+                    continue
+            elif labels is None:
                 print("classify unavailable: "
                       "panns-inference/torch/soundfile are not installed "
                       "(pip install panns-inference soundfile) "
@@ -1199,37 +1287,57 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 _shutdown_writer()
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
-                    queue_wait_s, db_s, writer_wait_s)
-            if write_q is not None:
-                if not _submit(("classify", sha, labels)):
+                    queue_wait_s, db_s, writer_wait_s,
+                    n_samples=n_samples, model_by_kind=model_by_kind)
+            else:
+                t_cls = time.time() - t_m
+                model_times.append((t_cls, sha, audio_s))
+                model_by_kind["classify"] += t_cls
+                jobs.append(("classify", sha, labels))
+                did_any = True
+        if not jobs:
+            continue
+        n_samples += 1
+        if write_q is not None:
+            pending_acks[sha] = pending_acks.get(sha, 0) + len(jobs)
+            ok = True
+            for job in jobs:
+                if not _submit(job):
                     print("  writer stopped early: "
                           f"{writer_state['error']}", file=sys.stderr)
+                    ok = False
                     break
                 submitted += 1
-                _drain_acks()
-            else:
-                _write_inline("classify", sha, labels)
+            if not ok:
+                break
+            _drain_acks()
+        else:
+            for job in jobs:
+                _write_inline(*job)
+            done += 1
     print()
     if write_q is not None:
         _shutdown_writer()
         # The writer processed everything ahead of the sentinel,
         # so every submitted result is acknowledged by now —
-        # unless it died, in which case done < submitted and the
+        # unless it died, in which case acked < submitted and the
         # missing ones are simply re-run next time.
         _drain_acks()
-        if done < submitted:
-            print(f"  writer stopped early: {submitted - done} of "
+        if acked < submitted:
+            print(f"  writer stopped early: {submitted - acked} of "
                   f"{submitted} results were not written",
                   file=sys.stderr)
     timing = _timing_summary(time.time() - t0, extract_s, commit_s,
                              model_times, queue_wait_s, db_s,
-                             writer_wait_s)
+                             writer_wait_s, n_samples=n_samples,
+                             model_by_kind=model_by_kind)
     print(timing["text"])
     return done, skipped, timing
 
 
 def _timing_summary(wall_s, extract_s, commit_s, model_times,
-                    queue_wait_s=0.0, db_s=0.0, writer_wait_s=0.0):
+                    queue_wait_s=0.0, db_s=0.0, writer_wait_s=0.0,
+                    n_samples=None, model_by_kind=None):
     """Timing breakdown for an _ai_pass run, as text + JSON-able dict.
 
     model_times is [(seconds, sha, audio seconds)] per model
@@ -1249,9 +1357,13 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
     thread's elapsed time, so model + queue wait + writer wait
     should account for nearly all of it; db/extract/commit are
     other threads' work that overlaps it.  A large remainder is
-    untimed main-thread work and worth a look.
+    untimed main-thread work and worth a look.  n_samples is
+    the sample count for the "for N samples" line — for "both"
+    it differs from len(model_times), which counts stage calls
+    (two per sample); model_by_kind splits the model total per
+    stage when both stages ran.
     """
-    n = len(model_times)
+    n = n_samples if n_samples is not None else len(model_times)
     model_s = sum(t for t, _, _ in model_times)
     first_s = model_times[0][0] if model_times else 0.0
     rest = [t for t, _, _ in model_times[1:]]
@@ -1262,6 +1374,15 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
         f"({n / max(wall_s, 0.1):.2f}/s)",
         f"  model {model_s:.1f}s total, first call {first_s:.1f}s "
         f"(includes model load), steady-state avg {rest_avg:.2f}s/sample",
+    ]
+    split = (model_by_kind is not None
+             and model_by_kind.get("transcribe", 0) > 0
+             and model_by_kind.get("classify", 0) > 0)
+    if split:
+        lines.append(
+            f"  transcribe model {model_by_kind['transcribe']:.1f}s, "
+            f"classify model {model_by_kind['classify']:.1f}s")
+    lines += [
         f"  extract {extract_s:.1f}s total "
         f"({'overlapped with model' if extract_s < wall_s else 'inline, adds to wall time'}), "
         f"commit {commit_s:.1f}s total",
@@ -1279,7 +1400,7 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
     for t, sha, audio_s in slowest:
         lines.append(f"  slowest: {sha[:16]} model {t:.2f}s, "
                      f"audio {audio_s:.1f}s")
-    return {
+    out = {
         "text": "\n".join(lines),
         "wall_s": round(wall_s, 2),
         "model_s": round(model_s, 2),
@@ -1294,40 +1415,71 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
                      "audio_s": round(a, 1)}
                     for t, sha, a in slowest],
     }
+    if split:
+        out["transcribe_s"] = round(model_by_kind["transcribe"], 2)
+        out["classify_s"] = round(model_by_kind["classify"], 2)
+    return out
 
 
 def main_ai(argv, kind):
+    what = {"transcribe": "transcription",
+            "classify": "classification",
+            "both": "transcription and classification"}[kind]
     ap = argparse.ArgumentParser(
         prog=f"mod-sample-db.py {kind}",
-        description=f"Run {kind} over samples already in the DB "
+        description=f"Run {what} over samples already in the DB "
                     f"(see _ai_pass).")
     ap.add_argument("--db", required=True)
     ap.add_argument("--limit", type=int, default=0,
                     help="only process this many samples (0 = all pending)")
     ap.add_argument("--force", action="store_true",
                     help="re-run samples that already have a result")
-    if kind == "transcribe":
+    if kind in ("transcribe", "both"):
         ap.add_argument("--model", default="large-v3-turbo",
                         help="faster-whisper model name")
-    else:
+        ap.add_argument("--beam-size", type=int, default=5,
+                        help="decoder beam width: 1 is greedy decoding, "
+                             "much faster than the default beam 5 at a "
+                             "small accuracy cost")
+        ap.add_argument("--no-vad", action="store_true",
+                        help="skip Silero VAD: one transcribe call over "
+                             "the whole clip instead of one per speech "
+                             "chunk (faster; more hallucination on "
+                             "non-speech, filtered at search time by "
+                             "no_speech_prob)")
+    if kind == "classify":
+        # The single-stage command keeps its historical --model
+        # spelling for the backend; "both" uses --classify-model
+        # so --model stays the Whisper model name there.
         ap.add_argument("--model", default="panns", choices=["panns", "clap"],
                         help="classify backend: PANNs CNN14 at 16 kHz "
                              "(default, fixed AudioSet labels) or LAION "
                              "CLAP zero-shot (free-text prompts, 48 kHz)")
+    if kind == "both":
+        ap.add_argument("--classify-model", default="panns",
+                        choices=["panns", "clap"],
+                        help="classify backend: PANNs CNN14 at 16 kHz "
+                             "(default, fixed AudioSet labels) or LAION "
+                             "CLAP zero-shot (free-text prompts, 48 kHz)")
     args = ap.parse_args(argv)
-    # Fail fast when the model package is missing, before extracting
+    # Fail fast when a model package is missing, before extracting
     # anything: a run that silently processes 0 samples is worse
     # than one that says so up front.
-    if kind == "transcribe":
+    need_whisper = kind in ("transcribe", "both")
+    need_classify = kind in ("classify", "both")
+    if need_whisper:
         try:
             import faster_whisper  # noqa: F401
         except ImportError:
             print("faster-whisper is not installed: "
                   "pip install faster-whisper", file=sys.stderr)
             return 1
-        model_name = args.model
-        classify_backend = "panns"
-    elif args.model == "clap":
+    classify_backend = "panns"
+    if kind == "classify":
+        classify_backend = args.model
+    elif kind == "both":
+        classify_backend = args.classify_model
+    if need_classify and classify_backend == "clap":
         try:
             import transformers  # noqa: F401
             import soundfile  # noqa: F401
@@ -1335,9 +1487,7 @@ def main_ai(argv, kind):
             print("transformers/soundfile are not installed: "
                   "pip install transformers soundfile", file=sys.stderr)
             return 1
-        model_name = "large-v3-turbo"
-        classify_backend = "clap"
-    else:
+    elif need_classify:
         try:
             import panns_inference  # noqa: F401
             import torch  # noqa: F401
@@ -1347,13 +1497,13 @@ def main_ai(argv, kind):
                   "pip install panns-inference soundfile",
                   file=sys.stderr)
             return 1
-        model_name = "large-v3-turbo"
-        classify_backend = "panns"
     db = connect_db(args.db)
-    done, skipped, timing = _ai_pass(db, kind, limit=args.limit,
-                                     force=args.force,
-                                     model_name=model_name,
-                                     classify_backend=classify_backend)
+    done, skipped, timing = _ai_pass(
+        db, kind, limit=args.limit, force=args.force,
+        model_name=args.model if need_whisper else "large-v3-turbo",
+        classify_backend=classify_backend,
+        beam_size=args.beam_size if need_whisper else 5,
+        vad_filter=not args.no_vad if need_whisper else True)
     db.close()
     print(json.dumps({"kind": kind, "done": done, "skipped": skipped,
                       "timing": {k: v for k, v in timing.items()
@@ -1743,7 +1893,8 @@ def main_regroup(argv):
 
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
          near_threshold=0.92, write_audio=True, walk_workers=8,
-         walk_cache=None, refresh_walk=False, classify_backend="panns"):
+         walk_cache=None, refresh_walk=False, classify_backend="panns",
+         beam_size=5, vad_filter=True):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
     db = connect_db(db_path)
@@ -1941,7 +2092,9 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                     # still abort the scan.
                     if do_transcribe:
                         try:
-                            r = transcribe_audio(audio, rate)
+                            r = transcribe_audio(audio, rate,
+                                                 beam_size=beam_size,
+                                                 vad_filter=vad_filter)
                         except Exception as e:  # noqa: BLE001
                             print(f"  transcribe failed for {sha[:16]}: "
                                   f"{e}", file=sys.stderr)
@@ -2000,7 +2153,7 @@ def main(argv=None):
         return main_search(argv[1:])
     if argv and argv[0] == "regroup":
         return main_regroup(argv[1:])
-    if argv and argv[0] in ("transcribe", "classify"):
+    if argv and argv[0] in ("transcribe", "classify", "both"):
         return main_ai(argv[1:], argv[0])
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("root", help="directory tree of tracker modules "
@@ -2014,6 +2167,14 @@ def main(argv=None):
                          "only if --transcribe/--classify need it")
     ap.add_argument("--transcribe", action="store_true")
     ap.add_argument("--classify", action="store_true")
+    ap.add_argument("--beam-size", type=int, default=5,
+                    help="Whisper decoder beam width for --transcribe "
+                         "(1 = greedy, much faster, slightly less "
+                         "accurate)")
+    ap.add_argument("--no-vad", action="store_true",
+                    help="skip Silero VAD for --transcribe: one call "
+                         "over the whole clip (faster; more hallucination "
+                         "on non-speech)")
     ap.add_argument("--classify-model", default="panns",
                     choices=["panns", "clap"],
                     help="classify backend: PANNs CNN14 at 16 kHz "
@@ -2036,6 +2197,8 @@ def main(argv=None):
                          do_transcribe=args.transcribe,
                          do_classify=args.classify,
                          classify_backend=args.classify_model,
+                         beam_size=args.beam_size,
+                         vad_filter=not args.no_vad,
                          near_threshold=args.near_threshold,
                          write_audio=not args.no_wav,
                          walk_workers=args.walk_workers,
