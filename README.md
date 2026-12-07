@@ -387,7 +387,8 @@ wall time and samples/s, model total, first call separately
 (it includes the model load) and the steady-state average
 per sample, total extraction time (overlapped with the
 model when prefetching, so it does not add to the wall
-time), total commit time, and the 5 slowest samples with
+time), total commit time, total DB-write time (INSERTs/
+DELETEs, excluding the commit), and the 5 slowest samples with
 their audio length — so a slow run can be told apart into
 model-bound, long-sample-bound, or overhead-bound at a
 glance.

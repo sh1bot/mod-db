@@ -952,11 +952,14 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     # time this thread spent blocked waiting for the producer,
     # i.e. how much of the wall the pipeline failed to hide;
     # model_times holds (seconds, sha, audio seconds) per model
-    # call, so the slowest samples can be named; commit_s is
+    # call, so the slowest samples can be named; db_s is the
+    # time in the per-sample INSERT/DELETE statements (the
+    # writes themselves, excluding the commit); commit_s is
     # total time in _commit_with_retry.
     extract_s = 0.0
     commit_s = 0.0
     queue_wait_s = 0.0
+    db_s = 0.0
     model_times = []
     # Parsed modules, cached so samples sharing a source module
     # do not each re-read and re-parse it.  Only the producer
@@ -1010,11 +1013,14 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       "installed (pip install faster-whisper)",
                       file=sys.stderr)
                 return done, skipped, _timing_summary(
-                    time.time() - t0, extract_s, commit_s, model_times)
+                    time.time() - t0, extract_s, commit_s, model_times,
+                    queue_wait_s, db_s)
+            t_db = time.time()
             db.execute(
                 "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
                 (sha, r["model"], r["language"], r["text"],
                  r["confidence"], r["no_speech_prob"]))
+            db_s += time.time() - t_db
         else:
             t_m = time.time()
             try:
@@ -1036,26 +1042,29 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       "(pip install transformers soundfile) for CLAP",
                       file=sys.stderr)
                 return done, skipped, _timing_summary(
-                    time.time() - t0, extract_s, commit_s, model_times)
+                    time.time() - t0, extract_s, commit_s, model_times,
+                    queue_wait_s, db_s)
+            t_db = time.time()
             db.execute("DELETE FROM labels WHERE sample_sha=? "
                        "AND model=?", (sha, label_model))
             for label, score in labels:
                 db.execute(
                     "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
                     (sha, label_model, label, score))
+            db_s += time.time() - t_db
         t_c = time.time()
         _commit_with_retry(db)
         commit_s += time.time() - t_c
         done += 1
     print()
     timing = _timing_summary(time.time() - t0, extract_s, commit_s,
-                             model_times, queue_wait_s)
+                             model_times, queue_wait_s, db_s)
     print(timing["text"])
     return done, skipped, timing
 
 
 def _timing_summary(wall_s, extract_s, commit_s, model_times,
-                    queue_wait_s=0.0):
+                    queue_wait_s=0.0, db_s=0.0):
     """Timing breakdown for an _ai_pass run, as text + JSON-able dict.
 
     model_times is [(seconds, sha, audio seconds)] per model
@@ -1067,6 +1076,11 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
     spent blocked waiting for the producer, i.e. how much of
     the wall the pipeline failed to hide (near zero when the
     model is the slow stage, near the wall when extraction is).
+    db_s is the per-sample INSERT/DELETE time (the writes
+    themselves, excluding the commit in commit_s).  Together
+    model + queue wait + db + commit should account for nearly
+    all of the wall; a large remainder is untimed main-thread
+    work and worth a look.
     """
     n = len(model_times)
     model_s = sum(t for t, _, _ in model_times)
@@ -1082,6 +1096,8 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
         f"  extract {extract_s:.1f}s total "
         f"({'overlapped with model' if extract_s < wall_s else 'inline, adds to wall time'}), "
         f"commit {commit_s:.1f}s total",
+        f"  db writes {db_s:.1f}s total (INSERTs/DELETEs, "
+        f"excluding commit)",
     ]
     if queue_wait_s > 0.05:
         lines.append(
@@ -1099,6 +1115,7 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
         "extract_s": round(extract_s, 2),
         "commit_s": round(commit_s, 2),
         "queue_wait_s": round(queue_wait_s, 2),
+        "db_s": round(db_s, 2),
         "slowest": [{"sha": sha, "model_s": round(t, 2),
                      "audio_s": round(a, 1)}
                     for t, sha, a in slowest],
