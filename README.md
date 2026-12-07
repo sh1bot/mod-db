@@ -402,6 +402,22 @@ The summary also reports queue wait: the time the main
 thread spent stalled waiting for extraction, i.e. how much
 of the wall the pipeline failed to hide.
 
+**Writer thread:** results go to a background writer thread
+(its own DB connection) over a bounded queue (32), so the
+main thread never blocks on SQLite — that matters when the
+scan is writing to the same DB concurrently, since the scan
+holds the write lock for a whole module at a time and a
+single INSERT here can take ~0.5s waiting on the lock. The
+writer commits per sample, as before, and acknowledges each
+committed result back, so `done` counts committed results,
+not queued ones; a kill loses at most the results still
+queued and a re-run redoes exactly the samples still
+missing a result. The summary reports writer wait: the time
+the main thread spent stalled handing results to the writer
+(queue full) plus waiting for it to drain at the end. (For
+an in-memory DB there is no second connection, so writes
+stay inline on the main thread.)
+
 ## Known limits
 
 - The waveform fingerprint assumes variants start at the same

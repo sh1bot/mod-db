@@ -876,6 +876,30 @@ def _pending_shas(db, kind, force=False, label_model=None):
         params).fetchall()]
 
 
+def _write_result(conn, kind, sha, payload, label_model):
+    """Execute one AI-pass result's writes on conn (no commit).
+
+    kind "transcribe": payload is the transcript dict from
+    transcribe_audio.  kind "classify": payload is the [(label,
+    score)] list from classify_audio.  Used by the writer
+    thread and by the inline path (in-memory DB) alike, so the
+    SQL lives in exactly one place.
+    """
+    if kind == "transcribe":
+        conn.execute(
+            "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+            (sha, payload["model"], payload["language"],
+             payload["text"], payload["confidence"],
+             payload["no_speech_prob"]))
+    else:
+        conn.execute("DELETE FROM labels WHERE sample_sha=? AND model=?",
+                     (sha, label_model))
+        for label, score in payload:
+            conn.execute(
+                "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
+                (sha, label_model, label, score))
+
+
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
              classify_backend="panns"):
     """Run one AI stage over samples already in the DB.
@@ -910,6 +934,20 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     are cached (see _extract_sample_audio), so each module is
     read once per pass instead of once per sample — on slow
     storage that read, not the model, is the bottleneck.
+
+    Writes are pipelined too: results go to a writer thread
+    (its own DB connection) over a bounded queue, so this
+    thread never blocks on SQLite.  That matters when another
+    process — the scan — is writing to the same DB: the scan
+    holds the write lock for a whole module at a time, so a
+    single INSERT here can take ~0.5s waiting on the lock.
+    The writer commits per sample, as before.  `done` counts
+    results the writer has committed (acknowledged back over
+    a second queue), so a kill loses at most the results still
+    queued (bounded by the queue size) and a re-run redoes
+    exactly the samples still missing a result.  For an
+    in-memory DB there is no path for a second connection, so
+    writes stay inline on this thread.
     Returns (done, skipped, timing) counts and the timing
     breakdown dict from _timing_summary.
     """
@@ -944,6 +982,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     if limit:
         shas = shas[:limit]
     done = skipped = 0
+    submitted = 0
     t0 = time.time()
     # Timing breakdown (see the summary printed at the end):
     # extract_s is total extraction time, measured in the
@@ -951,14 +990,22 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     # instead of adding to the wall time; queue_wait_s is the
     # time this thread spent blocked waiting for the producer,
     # i.e. how much of the wall the pipeline failed to hide;
-    # model_times holds (seconds, sha, audio seconds) per model
-    # call, so the slowest samples can be named; db_s is the
-    # time in the per-sample INSERT/DELETE statements (the
-    # writes themselves, excluding the commit); commit_s is
-    # total time in _commit_with_retry.
+    # writer_wait_s is the time this thread spent blocked
+    # handing a result to the writer (queue full); model_times
+    # holds (seconds, sha, audio seconds) per model call, so
+    # the slowest samples can be named; db_s is the time in
+    # the per-sample INSERT/DELETE statements (the writes
+    # themselves, excluding the commit) and commit_s the total
+    # time in _commit_with_retry — both measured in the writer
+    # thread when writes are pipelined, on this thread when
+    # they are inline.  The wall is this thread's elapsed time,
+    # so it should be accounted for by model + queue wait +
+    # writer wait (+ a little overhead); db/extract/commit are
+    # other threads' work that overlaps it.
     extract_s = 0.0
     commit_s = 0.0
     queue_wait_s = 0.0
+    writer_wait_s = 0.0
     db_s = 0.0
     model_times = []
     # Parsed modules, cached so samples sharing a source module
@@ -977,6 +1024,110 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         threading.Thread(target=_prefetch,
                          args=(db_path, shas, prefetch_q),
                          daemon=True).start()
+    # Writer thread (see the docstring): results are handed to
+    # it over write_q and it acknowledges each committed result
+    # back over ack_q, so `done` counts committed results, not
+    # queued ones.  writer_state carries the writer's timing
+    # totals and any error it hit, read back after it is joined.
+    write_q = None
+    ack_q = None
+    writer_thread = None
+    writer_state = {"db_s": 0.0, "commit_s": 0.0, "error": None}
+    _writer_stopped = False
+
+    def _writer(wdb_path, in_q, out_q, state):
+        wdb = connect_db(wdb_path)
+        try:
+            while True:
+                job = in_q.get()
+                if job is None:
+                    return
+                _kind, _sha, _payload = job
+                t_db = time.time()
+                try:
+                    _write_result(wdb, _kind, _sha, _payload,
+                                  label_model)
+                except Exception as e:  # noqa: BLE001 - report it
+                    state["error"] = e
+                    return
+                state["db_s"] += time.time() - t_db
+                t_c = time.time()
+                try:
+                    _commit_with_retry(wdb)
+                except Exception as e:  # noqa: BLE001
+                    state["error"] = e
+                    return
+                state["commit_s"] += time.time() - t_c
+                out_q.put(_sha)
+        finally:
+            wdb.close()
+
+    def _shutdown_writer():
+        nonlocal _writer_stopped, db_s, commit_s, writer_wait_s
+        if write_q is None or _writer_stopped:
+            return
+        _writer_stopped = True
+        # Sentinel with a timeout loop: put() blocks while the
+        # queue is full, and must not hang if the writer died.
+        # The whole shutdown — sentinel plus joining the writer
+        # while it drains what is queued — is main-thread time
+        # stalled waiting for the writer, so it counts in
+        # writer_wait_s, the same as blocking on put() above.
+        t_w = time.time()
+        while writer_thread.is_alive():
+            try:
+                write_q.put(None, timeout=1.0)
+                break
+            except queue.Full:
+                continue
+        writer_thread.join()
+        writer_wait_s += time.time() - t_w
+        db_s = writer_state["db_s"]
+        commit_s = writer_state["commit_s"]
+
+    def _submit(job):
+        """Hand one result to the writer; False if it died."""
+        nonlocal writer_wait_s
+        while True:
+            if not writer_thread.is_alive():
+                return False
+            t_w = time.time()
+            try:
+                write_q.put(job, timeout=1.0)
+            except queue.Full:
+                writer_wait_s += time.time() - t_w
+                continue
+            writer_wait_s += time.time() - t_w
+            return True
+
+    def _drain_acks():
+        nonlocal done
+        while True:
+            try:
+                ack_q.get_nowait()
+            except queue.Empty:
+                return
+            done += 1
+
+    def _write_inline(kind_, sha_, payload_):
+        """One result's writes + commit, on this thread."""
+        nonlocal db_s, commit_s, done
+        t_db = time.time()
+        _write_result(db, kind_, sha_, payload_, label_model)
+        db_s += time.time() - t_db
+        t_c = time.time()
+        _commit_with_retry(db)
+        commit_s += time.time() - t_c
+        done += 1
+
+    if db_path:
+        write_q = queue.Queue(maxsize=32)
+        ack_q = queue.Queue()
+        writer_thread = threading.Thread(
+            target=_writer,
+            args=(db_path, write_q, ack_q, writer_state),
+            daemon=True)
+        writer_thread.start()
     for i, sha in enumerate(shas, 1):
         if i % 10 == 0 or i == len(shas):
             print(f"\r[{i}/{len(shas)}] {kind} done={done} "
@@ -1012,15 +1163,19 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 print("transcribe unavailable: faster-whisper is not "
                       "installed (pip install faster-whisper)",
                       file=sys.stderr)
+                _shutdown_writer()
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
-                    queue_wait_s, db_s)
-            t_db = time.time()
-            db.execute(
-                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
-                (sha, r["model"], r["language"], r["text"],
-                 r["confidence"], r["no_speech_prob"]))
-            db_s += time.time() - t_db
+                    queue_wait_s, db_s, writer_wait_s)
+            if write_q is not None:
+                if not _submit(("transcribe", sha, r)):
+                    print("  writer stopped early: "
+                          f"{writer_state['error']}", file=sys.stderr)
+                    break
+                submitted += 1
+                _drain_acks()
+            else:
+                _write_inline("transcribe", sha, r)
         else:
             t_m = time.time()
             try:
@@ -1041,30 +1196,40 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       "for PANNs, or transformers/soundfile "
                       "(pip install transformers soundfile) for CLAP",
                       file=sys.stderr)
+                _shutdown_writer()
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
-                    queue_wait_s, db_s)
-            t_db = time.time()
-            db.execute("DELETE FROM labels WHERE sample_sha=? "
-                       "AND model=?", (sha, label_model))
-            for label, score in labels:
-                db.execute(
-                    "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
-                    (sha, label_model, label, score))
-            db_s += time.time() - t_db
-        t_c = time.time()
-        _commit_with_retry(db)
-        commit_s += time.time() - t_c
-        done += 1
+                    queue_wait_s, db_s, writer_wait_s)
+            if write_q is not None:
+                if not _submit(("classify", sha, labels)):
+                    print("  writer stopped early: "
+                          f"{writer_state['error']}", file=sys.stderr)
+                    break
+                submitted += 1
+                _drain_acks()
+            else:
+                _write_inline("classify", sha, labels)
     print()
+    if write_q is not None:
+        _shutdown_writer()
+        # The writer processed everything ahead of the sentinel,
+        # so every submitted result is acknowledged by now —
+        # unless it died, in which case done < submitted and the
+        # missing ones are simply re-run next time.
+        _drain_acks()
+        if done < submitted:
+            print(f"  writer stopped early: {submitted - done} of "
+                  f"{submitted} results were not written",
+                  file=sys.stderr)
     timing = _timing_summary(time.time() - t0, extract_s, commit_s,
-                             model_times, queue_wait_s, db_s)
+                             model_times, queue_wait_s, db_s,
+                             writer_wait_s)
     print(timing["text"])
     return done, skipped, timing
 
 
 def _timing_summary(wall_s, extract_s, commit_s, model_times,
-                    queue_wait_s=0.0, db_s=0.0):
+                    queue_wait_s=0.0, db_s=0.0, writer_wait_s=0.0):
     """Timing breakdown for an _ai_pass run, as text + JSON-able dict.
 
     model_times is [(seconds, sha, audio seconds)] per model
@@ -1077,10 +1242,14 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
     the wall the pipeline failed to hide (near zero when the
     model is the slow stage, near the wall when extraction is).
     db_s is the per-sample INSERT/DELETE time (the writes
-    themselves, excluding the commit in commit_s).  Together
-    model + queue wait + db + commit should account for nearly
-    all of the wall; a large remainder is untimed main-thread
-    work and worth a look.
+    themselves, excluding the commit in commit_s), measured in
+    the writer thread when writes are pipelined; writer_wait_s
+    is the time the main thread spent blocked handing results
+    to the writer (its queue full).  The wall is the main
+    thread's elapsed time, so model + queue wait + writer wait
+    should account for nearly all of it; db/extract/commit are
+    other threads' work that overlaps it.  A large remainder is
+    untimed main-thread work and worth a look.
     """
     n = len(model_times)
     model_s = sum(t for t, _, _ in model_times)
@@ -1103,6 +1272,10 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
         lines.append(
             f"  queue wait {queue_wait_s:.1f}s (main thread stalled "
             f"waiting for extraction)")
+    if writer_wait_s > 0.05:
+        lines.append(
+            f"  writer wait {writer_wait_s:.1f}s (main thread stalled "
+            f"waiting for the writer)")
     for t, sha, audio_s in slowest:
         lines.append(f"  slowest: {sha[:16]} model {t:.2f}s, "
                      f"audio {audio_s:.1f}s")
@@ -1115,6 +1288,7 @@ def _timing_summary(wall_s, extract_s, commit_s, model_times,
         "extract_s": round(extract_s, 2),
         "commit_s": round(commit_s, 2),
         "queue_wait_s": round(queue_wait_s, 2),
+        "writer_wait_s": round(writer_wait_s, 2),
         "db_s": round(db_s, 2),
         "slowest": [{"sha": sha, "model_s": round(t, 2),
                      "audio_s": round(a, 1)}
