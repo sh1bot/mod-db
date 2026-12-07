@@ -604,6 +604,60 @@ def _resample(audio, src_rate, dst_rate):
                      np.arange(len(audio)), audio).astype(audio.dtype)
 
 
+def _download_panns_checkpoint(ckpt_path, url=None):
+    """Download the PANNs 16 kHz checkpoint, atomically, with progress.
+
+    Downloads to a .part file in the same directory and renames it
+    into place only when complete, so a killed run never leaves a
+    partial file that looks like a checkpoint: the old code wrote
+    straight to ckpt_path, and _get_panns only checks existence,
+    so a partial download was trusted and then crashed in
+    torch.load.  A failed download removes the partial file and
+    re-raises.  Progress prints on one line (MB downloaded, and
+    percent when the server reports a size), throttled to twice a
+    second so it does not spam — a 320 MB download with no output
+    looks stuck, which is how this got written.
+    """
+    import time
+    import urllib.request
+    if url is None:
+        url = ("https://zenodo.org/records/3987831/files/"
+               "Cnn14_16k_mAP%3D0.438.pth?download=1")
+    tmp_path = ckpt_path + ".part"
+    os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+    print(f"downloading PANNs 16kHz checkpoint to {ckpt_path} ...")
+    last = 0.0
+
+    def _hook(blocknum, blocksize, totalsize):
+        nonlocal last
+        now = time.time()
+        done = blocknum * blocksize
+        if now - last < 0.5 and done < totalsize:
+            return
+        last = now
+        if totalsize > 0:
+            print(f"\r  {done / 1048576:.1f} / "
+                  f"{totalsize / 1048576:.1f} MB "
+                  f"({100.0 * done / totalsize:.0f}%)",
+                  end="", flush=True)
+        else:
+            print(f"\r  {done / 1048576:.1f} MB downloaded",
+                  end="", flush=True)
+
+    try:
+        urllib.request.urlretrieve(url, tmp_path, _hook)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    print()  # finish the progress line
+    os.replace(tmp_path, ckpt_path)
+
+
 def _get_panns():
     """Load (once per process) the PANNs CNN14 16 kHz model.
 
@@ -611,6 +665,8 @@ def _get_panns():
     panns-inference/torch is not installed.
     """
     global _PANNS_MODEL
+    import pickle  # corrupt-checkpoint detection in the load below
+    import zipfile
     try:
         import torch
         from panns_inference.models import Cnn14
@@ -618,15 +674,10 @@ def _get_panns():
     except ImportError:
         return None
     if _PANNS_MODEL is None:
-        import os, urllib.request
         ckpt_path = os.path.join(os.path.expanduser("~"), "panns_data",
                                  "Cnn14_16k_mAP=0.438.pth")
         if not os.path.exists(ckpt_path):
-            os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
-            print(f"downloading PANNs 16kHz checkpoint to {ckpt_path} ...")
-            urllib.request.urlretrieve(
-                "https://zenodo.org/records/3987831/files/"
-                "Cnn14_16k_mAP%3D0.438.pth?download=1", ckpt_path)
+            _download_panns_checkpoint(ckpt_path)
         # The 16 kHz checkpoint was trained with 16 kHz features
         # (512-sample window, 160 hop, mel up to 8 kHz) — the
         # panns_inference default is the 32 kHz model, so build
@@ -636,8 +687,20 @@ def _get_panns():
         # weights_only=False: this is the official PANNs Zenodo
         # release, but an old-format checkpoint that pickles numpy
         # objects, which torch>=2.6 refuses under weights_only.
-        ckpt = torch.load(ckpt_path, map_location="cpu",
-                          weights_only=False)
+        try:
+            ckpt = torch.load(ckpt_path, map_location="cpu",
+                              weights_only=False)
+        except (EOFError, RuntimeError, zipfile.BadZipFile,
+                pickle.UnpicklingError):
+            # A corrupt checkpoint — most likely a partial download
+            # left by the old non-atomic downloader, which only
+            # checked existence: fetch a fresh copy once and retry
+            # rather than failing on a file we can replace.
+            print(f"checkpoint {ckpt_path} is unreadable; "
+                  "re-downloading ...")
+            _download_panns_checkpoint(ckpt_path)
+            ckpt = torch.load(ckpt_path, map_location="cpu",
+                              weights_only=False)
         model.load_state_dict(ckpt["model"])
         model.eval()
         device = "cuda" if torch.cuda.is_available() else "cpu"
