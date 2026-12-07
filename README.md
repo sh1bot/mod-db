@@ -3,7 +3,7 @@
 Built from the conversation about a large ProTracker MOD collection:
 extract every embedded sample, deduplicate it, and leave hooks for
 speech transcription (Parakeet / Whisper) and instrument labelling
-(CLAP) on the GPU box.
+(PANNs CNN14, with CLAP as an option) on the GPU box.
 
 ## What it does
 
@@ -36,9 +36,10 @@ speech transcription (Parakeet / Whisper) and instrument labelling
 - SQLite DB, incremental: a MOD whose SHA-256 is already recorded is
   skipped on re-runs; unchanged samples are never re-extracted.
 - Optional `--transcribe` (faster-whisper large-v3-turbo) and
-  `--classify` (LAION CLAP zero-shot) stages, with model name and
-  score stored per sample. Both are skipped cleanly if their
-  packages aren't installed.
+  `--classify` (PANNs CNN14 at 16 kHz, fixed AudioSet labels;
+  LAION CLAP zero-shot with `--classify-model clap`) stages,
+  with model name and score stored per sample. Both are skipped
+  cleanly if their packages aren't installed.
 
 ## Verified here (synthetic MODs, no GPU)
 
@@ -256,10 +257,49 @@ vocal variant via `--similar-wav` at similarity 1.000.
 The transcription and classification stages are written but not
 run — this box has no torch/GPU. Run them on the 3090 box first
 on a handful of speech-like samples:
-`pip install faster-whisper` then `--transcribe`; `pip install
-transformers soundfile` then `--classify`. Parakeet TDT 0.6B v3
+`pip install faster-whisper` then `--transcribe`;
+`pip install panns-inference soundfile` then `--classify`
+(`pip install transformers soundfile` only if you want the CLAP
+backend, `--classify-model clap`). Parakeet TDT 0.6B v3
 via NeMo is the faster, more accurate English alternative to
 Whisper — swap it in `transcribe_file()` if you prefer it.
+
+Classify's default backend is PANNs CNN14 at 16 kHz, not CLAP:
+CLAP's feature extractor was trained at 48 kHz and raises
+instead of resampling if the input rate is anything else —
+`ValueError: ... was trained using a sampling rate of 48000 ...
+and not 8287` for a MOD sample — while an 8,287 Hz sample has
+no content above ~4 kHz to recover by upsampling 6x. PANNs'
+16 kHz checkpoint (`Cnn14_16k_mAP=0.438`, downloaded from
+Zenodo to `~/panns_data/` on first use) needs only a 2x
+upsample, and the trade is fixed 527 AudioSet labels instead
+of CLAP's free-text prompts. Two things the real-model check
+in this sandbox caught: the old checkpoint pickles numpy
+objects, so it is loaded with `weights_only=False` (torch
+>= 2.6 refuses it otherwise), and `np.interp` returns
+float64, which the float32 network rejects — resampling
+preserves the input dtype. Clips shorter than ~0.35s are
+zero-padded to 1s first, or the network's pooling collapses
+the time axis to zero ("Output size is too small"). Verified
+with the real checkpoint on CPU against real MOD samples:
+music → Music 0.90 / Video game music, piano sample →
+Keyboard 0.25 / Piano 0.18; a 0.03s clip classifies after
+padding (Music 0.12, honestly low). The CLAP backend is
+still there (`--classify-model clap`); it resamples to
+48 kHz itself and passes 48000 to the processor, verified
+with a stub extractor that rejects any other rate.
+
+Transcribe is deliberately NOT gated on classify results:
+the point of the transcript index is spoken-word search, and
+a gate would hide every sample it misjudges — quiet speech,
+a half-second word, speech under music. Transcribe
+everything; Whisper's `no_speech_prob`, stored with each
+transcript, is the speech filter at search time
+(`--speech-only`). A `--speech-only` transcribe option —
+only transcribe samples whose labels include a speech class
+above a threshold — would make sense as a future option if
+transcribe time ever dominates, but it is not built: it is
+not initially helpful, and it trades recall for speed.
 
 One thing that *was* wrong in those stages, found while answering
 a question about scan speed: both stages used to load their model
@@ -285,13 +325,7 @@ change: the first version also passed `sampling_rate=16000` to
 16 kHz for ndarray input), so it raised `TypeError:
 WhisperModel.transcribe() got an unexpected keyword argument
 'sampling_rate'`. That argument was removed; the array is 16 kHz
-by construction. A third one, from `classify`: CLAP's feature
-extractor was trained at 48 kHz and raises instead of resampling
-if the input rate is anything else — `ValueError: ... was trained
-using a sampling rate of 48000 ... and not 8287` for a MOD sample.
-`classify_file()` now resamples the audio to 48 kHz itself and
-passes 48000 to the processor; verified with a stub extractor
-that rejects any other rate.
+by construction.
 
 ## Transcribing / labelling samples already in the DB
 
@@ -308,7 +342,7 @@ samples still missing a result, unless `--force` is given:
 
 ```
 python3 mod-sample-db.py transcribe --db mods.db [--limit 50] [--force]
-python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force]
+python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force] [--model pann|clap]
 ```
 
 **Running it in parallel with the scan:** yes — that is what it
