@@ -127,6 +127,32 @@ The scan summary now reports `wav_bytes_if_written`, so a `--no-wav`
 run tells you exactly how much disk the WAVs *would* have taken
 before you commit to them.
 
+## Interrupting and restarting
+
+Killing the scan at any point is safe: every module is committed
+as one transaction, so a kill mid-module rolls that module back
+and it is re-scanned cleanly next time; everything already
+committed stays committed. Restarting the *scan* phase is
+therefore cheap — except for two things that used to be repeated
+on every restart, and are now avoided:
+
+- **The walk.** Re-walking a 485,840-file tree took ~29 minutes
+  in the run that prompted this. `--walk-cache walk.json` saves
+  the module list to a file (atomically, and refreshed every few
+  seconds during the walk, so a kill leaves the last complete
+  snapshot), and a later run with the same `--walk-cache` loads
+  it instead of re-walking. It is a snapshot: modules added after
+  the cache was written are not in it — use `--refresh-walk` to
+  re-walk and overwrite it.
+- **Re-hashing every file.** To check whether a module is already
+  in the DB the scan used to read the whole file and hash it,
+  for every file, on every restart. `file_index` in the DB now
+  memoises path → module hash keyed by size+mtime, so a restart
+  re-reads only files that changed or are new. Verified: a
+  36-module test tree scanned once, then re-run with the walk
+  cache — it loaded the cache, skipped all 36 modules, and
+  finished in 0.6s.
+
 ## Progress
 
 Three live progress lines, all `\r` + flush, updated at most twice a
@@ -234,6 +260,13 @@ on a handful of speech-like samples:
 transformers soundfile` then `--classify`. Parakeet TDT 0.6B v3
 via NeMo is the faster, more accurate English alternative to
 Whisper — swap it in `transcribe_file()` if you prefer it.
+
+One thing that *was* wrong in those stages, found while answering
+a question about scan speed: both stages used to load their model
+fresh for every sample — a full model load per sample, which at
+thousands of samples would have dominated the run. Both now load
+once per process and cache the model (verified with a stub
+faster-whisper: 2 calls, 1 model instantiation).
 
 ## Known limits
 

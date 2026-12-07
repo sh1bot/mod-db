@@ -344,6 +344,14 @@ def write_wav(path, data, rate=int(NOMINAL_RATE)):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mods(
   mod_sha TEXT PRIMARY KEY, path TEXT, song_name TEXT, scanned_at REAL);
+CREATE TABLE IF NOT EXISTS file_index(
+  path TEXT PRIMARY KEY, mod_sha TEXT, size INT, mtime REAL);
+-- file_index is a restart memo, not the record of truth: for a
+-- path whose size+mtime are unchanged since it was last hashed,
+-- the scan reuses the stored mod_sha instead of re-reading the
+-- whole file to hash it again.  Any size/mtime change re-hashes.
+-- mods (keyed by mod_sha) remains the authoritative record; a
+-- file_index hit for a mod_sha that is not in mods is re-scanned.
 CREATE TABLE IF NOT EXISTS samples(
   sha256 TEXT PRIMARY KEY, fingerprint BLOB, waveform_fp BLOB,
   n_bytes INT, n_samples INT,
@@ -379,13 +387,29 @@ def connect_db(path):
 
 # ---------------------------------------------------------------- optional stages
 
+# Model caches for the optional stages (loaded once, see below).
+_WHISPER_MODEL = None  # (model_name, WhisperModel)
+_CLAP_MODEL = None     # (ClapProcessor, ClapModel)
+
+
 def transcribe_file(wav_path, model_name="large-v3-turbo"):
-    """faster-whisper transcription. Returns dict or None if unavailable."""
+    """faster-whisper transcription. Returns dict or None if unavailable.
+
+    The model is loaded once per process and cached in a module
+    global: loading it per sample (the original form of this
+    function) would cost a full model load — seconds, plus GPU
+    memory churn — for every sample, which at thousands of
+    samples would dominate the whole run.
+    """
+    global _WHISPER_MODEL
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         return None
-    model = WhisperModel(model_name, device="cuda", compute_type="float16")
+    if _WHISPER_MODEL is None or _WHISPER_MODEL[0] != model_name:
+        _WHISPER_MODEL = (model_name, WhisperModel(
+            model_name, device="cuda", compute_type="float16"))
+    model = _WHISPER_MODEL[1]
     segments, info = model.transcribe(wav_path, beam_size=5, vad_filter=True)
     text, logprob = [], 0.0
     n = 0
@@ -401,14 +425,24 @@ def transcribe_file(wav_path, model_name="large-v3-turbo"):
 
 
 def classify_file(wav_path, prompts=CLAP_PROMPTS):
-    """LAION CLAP zero-shot labels. Returns [(label, score)] or None."""
+    """LAION CLAP zero-shot labels. Returns [(label, score)] or None.
+
+    The model and processor are loaded once per process and cached
+    (see transcribe_file): per-sample loading would cost a full
+    model load for every sample.
+    """
+    global _CLAP_MODEL
     try:
         import torch
         from transformers import ClapModel, ClapProcessor
     except ImportError:
         return None
-    proc = ClapProcessor.from_pretrained("laion/clap-htsat-unfused")
-    model = ClapModel.from_pretrained("laion/clap-htsat-unfused").cuda().eval()
+    if _CLAP_MODEL is None:
+        proc = ClapProcessor.from_pretrained("laion/clap-htsat-unfused")
+        model = ClapModel.from_pretrained(
+            "laion/clap-htsat-unfused").cuda().eval()
+        _CLAP_MODEL = (proc, model)
+    proc, model = _CLAP_MODEL
     import soundfile as sf
     audio, sr = sf.read(wav_path)
     inputs = proc(text=prompts, audio=audio, sampling_rate=sr,
@@ -799,77 +833,117 @@ def main_regroup(argv):
 # ---------------------------------------------------------------- main scan
 
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
-         near_threshold=0.92, write_audio=True, walk_workers=8):
+         near_threshold=0.92, write_audio=True, walk_workers=8,
+         walk_cache=None, refresh_walk=False):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
     db = connect_db(db_path)
-    # Collect the .mod files first, with a live progress line: on a
-    # large tree (a slow NAS mount, thousands of subdirectories) this
-    # walk is itself the long silent phase, so it reports as it goes
-    # rather than only after it finishes.
-    #
-    # The walk is PARALLEL, not sequential os.walk: each directory
-    # listing is a separate thread.  That matters because the walk
-    # is I/O-latency bound, not CPU bound — on a NAS mount each
-    # readdir is a network round trip, so one thread at a time spends
-    # most of its life waiting.  Eight listings in flight at once
-    # hides most of that latency.  A native (C/Rust) rewrite of the
-    # walk alone would gain almost nothing here: Python's os.scandir
-    # is already a C call, and the bottleneck is waiting on the
-    # filesystem, not Python code.  Parallelism is the fix, and it
-    # works in either language.
+    # Interrupting the scan is safe at any point: every MOD is
+    # committed as one transaction (db.commit() at the end of its
+    # loop iteration), so a kill mid-MOD rolls that MOD back and
+    # it is re-scanned cleanly on the next run; everything already
+    # committed stays committed.  Restarting is therefore cheap
+    # for the scan phase — except for two things this function
+    # now avoids repeating:
+    #   * the walk itself: --walk-cache saves the module list to
+    #     a file (atomically, and refreshed every few seconds
+    #     during the walk, so a kill leaves the last complete
+    #     snapshot), and a later run with the same --walk-cache
+    #     loads it instead of re-walking.  It is a snapshot:
+    #     modules added after the cache was written are not in
+    #     it — use --refresh-walk to re-walk and overwrite it.
+    #   * re-hashing every file to check whether it is already
+    #     in the DB: file_index (see SCHEMA) memoises
+    #     path -> mod_sha keyed by size+mtime, so a restart
+    #     re-reads only files that changed (or are new).
     import time
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     _w0 = time.time()
     _w_last = 0.0
     mod_files = []
     _dirs = _files = 0
+    _walked = True
 
-    def _scan_dir(path):
+    def _save_walk_cache(paths):
+        if not walk_cache:
+            return
+        tmp = f"{walk_cache}.tmp-{os.getpid()}"
         try:
-            entries = list(os.scandir(path))
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"version": 1, "root": root}) + "\n")
+                for p in paths:
+                    f.write(json.dumps(p) + "\n")
+            os.replace(tmp, walk_cache)
         except OSError:
-            return [], [], 0
-        mods, subdirs = [], []
-        for e in entries:
-            try:
-                if e.is_dir(follow_symlinks=False):
-                    subdirs.append(e.path)
-                elif (e.is_file(follow_symlinks=False)
-                        and os.path.splitext(e.name)[1].lower() in MODULE_EXTS):
-                    mods.append(e.path)
-            except OSError:
-                pass
-        return mods, subdirs, len(entries)
+            pass
 
-    _workers = max(1, walk_workers)
-    with ThreadPoolExecutor(max_workers=_workers) as _ex:
-        _pending = {_ex.submit(_scan_dir, root)}
-        while _pending:
-            _done, _pending = wait(_pending, timeout=0.1,
-                                   return_when=FIRST_COMPLETED)
-            for _fut in _done:
-                _mods, _subdirs, _n = _fut.result()
-                mod_files.extend(_mods)
-                _dirs += 1
-                _files += _n
-                for _sub in _subdirs:
-                    _pending.add(_ex.submit(_scan_dir, _sub))
-            _now = time.time()
-            if _now - _w_last >= 0.5:
-                _w_last = _now
-                print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
-                      f"{len(mod_files)} modules so far "
-                      f"({_dirs / max(_now - _w0, 0.1):.0f} dirs/s, "
-                      f"{_workers} workers)",
-                      end="", flush=True)
-    mod_files.sort()
-    print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
-          f"{len(mod_files)} modules found in {time.time() - _w0:.1f}s")
-    # (.mod is parsed by parse_mod; .xm/.s3m/.it by trackmod if it is
-    #  installed, otherwise skipped with a note.  Other tracker
-    #  formats — OctaMED .okt/.med, .stm, etc. — are not collected
-    #  at all: see the module docstring.)
+    def _load_walk_cache():
+        try:
+            with open(walk_cache, encoding="utf-8") as f:
+                header = json.loads(f.readline())
+                if header.get("version") != 1 or header.get("root") != root:
+                    return None
+                return [json.loads(line) for line in f if line.strip()]
+        except (OSError, ValueError):
+            return None
+
+    if walk_cache and not refresh_walk:
+        cached = _load_walk_cache()
+        if cached is not None:
+            mod_files = sorted(cached)
+            _walked = False
+            print(f"Loaded {len(mod_files)} modules from walk cache "
+                  f"{walk_cache} (use --refresh-walk to re-walk)")
+    if _walked:
+
+        def _scan_dir(path):
+            try:
+                entries = list(os.scandir(path))
+            except OSError:
+                return [], [], 0
+            mods, subdirs = [], []
+            for e in entries:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        subdirs.append(e.path)
+                    elif (e.is_file(follow_symlinks=False)
+                            and os.path.splitext(e.name)[1].lower() in MODULE_EXTS):
+                        mods.append(e.path)
+                except OSError:
+                    pass
+            return mods, subdirs, len(entries)
+
+        _workers = max(1, walk_workers)
+        with ThreadPoolExecutor(max_workers=_workers) as _ex:
+            _pending = {_ex.submit(_scan_dir, root)}
+            while _pending:
+                _done, _pending = wait(_pending, timeout=0.1,
+                                       return_when=FIRST_COMPLETED)
+                for _fut in _done:
+                    _mods, _subdirs, _n = _fut.result()
+                    mod_files.extend(_mods)
+                    _dirs += 1
+                    _files += _n
+                    for _sub in _subdirs:
+                        _pending.add(_ex.submit(_scan_dir, _sub))
+                _now = time.time()
+                if _now - _w_last >= 0.5:
+                    _w_last = _now
+                    print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
+                          f"{len(mod_files)} modules so far "
+                          f"({_dirs / max(_now - _w0, 0.1):.0f} dirs/s, "
+                          f"{_workers} workers)",
+                          end="", flush=True)
+                    if _now - _w0 > 5:
+                        _save_walk_cache(mod_files)
+        mod_files.sort()
+        _save_walk_cache(mod_files)
+        print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
+              f"{len(mod_files)} modules found in {time.time() - _w0:.1f}s")
+        # (.mod is parsed by parse_mod; .xm/.s3m/.it by trackmod if it is
+        #  installed, otherwise skipped with a note.  Other tracker
+        #  formats — OctaMED .okt/.med, .stm, etc. — are not collected
+        #  at all: see the module docstring.)
     stats = {"mods": 0, "mods_skipped": 0, "slots": 0, "empty_slots": 0,
              "unique_exact": 0, "new_samples": 0, "wav_bytes": 0}
     import time
@@ -886,8 +960,25 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                   f"new_samples={stats['new_samples']} "
                   f"{_i / _elapsed:.1f} mods/s",
                   end="", flush=True)
-        with open(path, "rb") as f:
-            mod_sha = hashlib.sha256(f.read()).hexdigest()
+        # Reuse the file_index memo when size+mtime are unchanged:
+        # otherwise hash the file (and record it for next time).
+        _st = None
+        try:
+            _st = os.stat(path)
+            _memo = db.execute(
+                "SELECT mod_sha FROM file_index "
+                "WHERE path=? AND size=? AND mtime=?",
+                (path, _st.st_size, _st.st_mtime)).fetchone()
+            mod_sha = _memo[0] if _memo else None
+        except OSError:
+            mod_sha = None
+        if mod_sha is None:
+            with open(path, "rb") as f:
+                mod_sha = hashlib.sha256(f.read()).hexdigest()
+            if _st is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO file_index VALUES (?,?,?,?)",
+                    (path, mod_sha, _st.st_size, _st.st_mtime))
         if db.execute("SELECT 1 FROM mods WHERE mod_sha=?",
                       (mod_sha,)).fetchone():
             stats["mods_skipped"] += 1
@@ -1010,6 +1101,13 @@ def main(argv=None):
     ap.add_argument("--walk-workers", type=int, default=8,
                     help="parallel directory-listing threads for the "
                          "Finding MODs walk (default 8; 1 = sequential)")
+    ap.add_argument("--walk-cache",
+                    help="file to save the module list found by the walk "
+                         "to, and load it from on the next run instead of "
+                         "re-walking (a snapshot: modules added later are "
+                         "not in it; use --refresh-walk to re-walk)")
+    ap.add_argument("--refresh-walk", action="store_true",
+                    help="ignore --walk-cache and re-walk, overwriting it")
     args = ap.parse_args(argv)
     if args.out is None and not args.no_wav:
         ap.error("--out is required unless --no-wav is given")
@@ -1018,7 +1116,9 @@ def main(argv=None):
                          do_classify=args.classify,
                          near_threshold=args.near_threshold,
                          write_audio=not args.no_wav,
-                         walk_workers=args.walk_workers)
+                         walk_workers=args.walk_workers,
+                         walk_cache=args.walk_cache,
+                         refresh_walk=args.refresh_walk)
     print(json.dumps(stats, indent=2))
     for gid, members in groups:
         if len(members) > 1:
