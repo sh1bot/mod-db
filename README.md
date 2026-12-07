@@ -12,11 +12,20 @@ speech transcription (Parakeet / Whisper) and instrument labelling
 - Parses tracker modules, not just .mod: **.mod** (ProTracker /
   SoundTracker, 31- and 15-sample, hand-rolled parser in the file),
   **.xm** (FastTracker II), **.s3m** (Scream Tracker 3) and **.it**
-  (Impulse Tracker) via the `trackmod` library
-  (`pip install trackmod`, Python 3.12+). Without trackmod, .mod
-  still works and the other formats are skipped with a note.
+  (Impulse Tracker) via the native `libxmp` C library (ctypes
+  wrapper in the file; `apt install libxmp4` / the system libxmp).
+  libxmp is ~3.4x faster than the pure-Python `trackmod` parse on
+  the 16-module test batch (14.4s → 4.3s; XM/S3M 20–100x, IT
+  less where stereo samples are IT215-compressed) and is proven
+  bit-identical to it by `test_libxmp_equiv.py` (419/419 hashes,
+  waveform and spectral fingerprints at cosine 1.0000). `trackmod`
+  (`pip install trackmod`, Python 3.12+) is the fallback when
+  libxmp is not installed, or for stereo IT samples (libxmp loads
+  only the left channel; those fall back to trackmod's read_sample
+  for that one sample). Without either, .mod still works and the
+  other formats are skipped with a note.
   **Not supported:** OctaMED (.okt/.med), .stm and other legacy
-  formats — trackmod does not read them, and they are not collected
+  formats — neither parser reads them, and they are not collected
   by the walk. If your collection is heavy on those, they are the
   next gap.
 - Extracts each sample once, unlooped (one pass through the loop),
@@ -63,12 +72,16 @@ skip works).
 ## Verified on real XM/S3M/IT (Mod Archive, 16 modules, 277 samples)
 
 Downloaded 6 .xm, 6 .it and 4 .s3m from Mod Archive's random list.
-trackmod loaded all 16; the scan recorded 16 modules, 419 slots
-(136 empty — instruments with no PCM, e.g. AdLib, or empty slots),
-277 unique samples, 283 occurrences, and 1 near-duplicate pair.
-WAVs are written at each sample's own rate (44.1 kHz and 8,363 Hz
-seen in the same batch), and a `--similar-wav` round-trip on one
-of them finds itself at similarity 1.000. Without trackmod
+libxmp loaded all 16 (trackmod as the fallback for stereo IT
+samples); the scan recorded 16 modules, 419 slots (136 empty —
+instruments with no PCM, e.g. AdLib, or empty slots), 277 unique
+samples, 283 occurrences, and 1 near-duplicate pair. WAVs are
+written at each sample's own rate (44.1 kHz and 8,363 Hz seen in
+the same batch), and a `--similar-wav` round-trip on one of them
+finds itself at similarity 1.000. A re-scan of the same 36-module
+tree (20 .mod + these 16) with libxmp reproduces the trackmod
+result exactly: 36 modules, 575 samples, 582 occurrences, and the
+MOD subset's SHA list identical. Without libxmp or trackmod
 installed, the same tree still scans its .mod files and skips the
 others with a clear `No module named 'trackmod'` note. MOD
 regression: the 20-MOD batch still gives exactly 20 mods, 299

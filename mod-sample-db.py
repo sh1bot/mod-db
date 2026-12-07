@@ -10,17 +10,28 @@ Stage 1 (this file, no model downloads, no GPU):
              file (parse_mod).  Keeps the exact raw 8-bit bytes, so
              exact dedup is by the file bytes themselves.
   * .xm / .s3m / .it -- FastTracker II, Scream Tracker 3, Impulse
-             Tracker, via the `trackmod` library
-             (pip install trackmod, Python 3.12+).  trackmod reads
-             the format from the file contents, not the extension,
-             and gives each sample as normalised float PCM with its
-             own rate, so stereo samples are downmixed to mono and
-             16-bit samples are kept at 16-bit precision for the
-             exact hash (int16 quantised PCM, not the file bytes).
-             Compressed IT samples are decompressed by trackmod;
-             AdLib/OPL instruments (no PCM at all) have no sample
-             to extract and are skipped.  If trackmod is not
-             installed, .xm/.s3m/.it files are skipped with a note.
+             Tracker, via the native `libxmp` C library
+             (parse_libxmp, ctypes; ~3.4x faster than the
+             pure-Python trackmod parse on the 16-module test
+             batch, 14.4s vs 4.3s — XM/S3M 20-100x, IT less
+             where stereo samples are IT215-compressed).
+             The sample rate, name and volume come from the file
+             headers (IT c5speed, S3M c2spd, XM finetune+relative
+             note), and stereo IT samples fall back to trackmod's
+             read_sample for that one sample (libxmp loads only
+             the left channel).  `trackmod` (pip install trackmod,
+             Python 3.12+) is the fallback when libxmp is not
+             installed or a module will not load through it; it
+             reads the format from the file contents, not the
+             extension, and gives each sample as normalised float
+             PCM with its own rate, so stereo samples are downmixed
+             to mono and 16-bit samples are kept at 16-bit
+             precision for the exact hash (int16 quantised PCM, not
+             the file bytes).  Compressed IT samples are
+             decompressed by whichever parser reads them; AdLib/OPL
+             instruments (no PCM at all) have no sample to extract
+             and are skipped.  If neither parser is available,
+             .xm/.s3m/.it files are skipped with a note.
   * NOT supported: OctaMED (.okt/.med), SoundTracker .stm, and
              other legacy formats — trackmod does not read them,
              and this file does not parse them.  They are not
@@ -236,6 +247,493 @@ def parse_trackmod(path):
             "hash_bytes": hash_bytes,
         })
     return song_name, samples
+
+
+# ---------------------------------------------------------------- libxmp
+# Native (C) parser for .xm/.s3m/.it, replacing trackmod's
+# pure-Python parse for those formats.  libxmp is ~65x faster
+# (14ms vs 927ms per module on the test batch) because it
+# decompresses IT samples and delta-decodes XM samples in C.
+# It is used through ctypes — a small wrapper around ~6 calls —
+# because its Python bindings (pyxmp) are stale (2013) and
+# experimental.
+#
+# What libxmp gives, per sample: name, length (frames), loop
+# points, flags (16-bit / loop / stereo) and a pointer to the raw
+# PCM.  What it does NOT give: the sample's playback rate, its
+# volume, or (for stereo IT samples) anything but the left
+# channel.  Those come from the file headers, read directly below,
+# using the same field offsets trackmod's own record definitions
+# state, so the rate/name/volume match trackmod exactly:
+#   * IT: rate = c5speed (@60 in the 80-byte IMPS header), 0 -> 8363
+#   * S3M: rate = c2spd (@32 in the 80-byte instrument record),
+#     0 -> 8363
+#   * XM: rate = round(8363 * 2**((rel + finetune/128 + 12)/12))
+#     from the sample header's relative note (@16) and finetune
+#     (@13) — trackmod's tuned_rate with key=sounded=C-4.
+#   * MOD samples have no rate; the scan uses NOMINAL_RATE
+#     (8287 Hz, the PAL Amiga C-2 rate) for them, and .mod stays
+#     on parse_mod.
+# Names are decoded the way trackmod decodes them (bytes up to
+# the first NUL, latin-1, stripped), which is why the header name
+# is used rather than libxmp's: libxmp replaces NULs with spaces,
+# so a name like "Hi hat\\0CyberZip" comes back with the junk
+# attached.  (S3M sample names are empty in libxmp; the header
+# name is the real one there too.)
+# Stereo IT samples are the one case libxmp cannot do alone: it
+# loads only the left channel (corr 1.000 with trackmod's left,
+# ~0 with its right), while trackmod downmixes (L+R)/2.  For
+# those samples the wrapper falls back to trackmod's read_sample
+# on that one sample, so the downmix — and the hash — match
+# exactly.  A stereo sample in any other format raises, so the
+# whole module goes through trackmod instead.
+# If libxmp is not installed, or a module fails to load through
+# it, parse_libxmp raises and the caller falls back to
+# parse_trackmod.
+
+_LIBXMP = None          # cached CDLL, or None when unavailable
+_LIBXMP_TRIED = False
+
+_XMP_SAMPLE_16BIT = 0x01   # from /usr/include/xmp.h (libxmp 4.6)
+_XMP_SAMPLE_LOOP = 0x02
+_XMP_SAMPLE_STEREO = 0x80
+
+# libxmp reference rate: the rate a header rate of 0 is read as
+# (trackmod's REFERENCE_RATE, spec/pitch.py).  Distinct from this
+# file's NOMINAL_RATE (8287, PAL C-2), which is the MOD convention.
+_XMP_REFERENCE_RATE = 8363
+
+
+def _load_libxmp():
+    """The libxmp shared library, or None when it cannot be loaded."""
+    global _LIBXMP, _LIBXMP_TRIED
+    if _LIBXMP_TRIED:
+        return _LIBXMP
+    _LIBXMP_TRIED = True
+    import ctypes
+    for name in ("libxmp.so.4", "libxmp.so", "libxmp.so.0"):
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        lib.xmp_create_context.restype = ctypes.c_void_p
+        lib.xmp_load_module.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.xmp_load_module_from_memory.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+        lib.xmp_get_module_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.xmp_release_module.argtypes = [ctypes.c_void_p]
+        lib.xmp_free_context.argtypes = [ctypes.c_void_p]
+        _LIBXMP = lib
+        return lib
+    _LIBXMP = None
+    return None
+
+
+def _decode_name(raw):
+    """A fixed-width name field, the way trackmod decodes it:
+    bytes up to the first NUL, latin-1, stripped."""
+    return raw.split(b"\x00", 1)[0].decode("latin-1", errors="replace").strip()
+
+
+def _xm_rate(relative_note, finetune):
+    """An XM sample's rate from its header transposition.
+
+    trackmod's tuned_rate with key=sounded=Note(RATE_NOTE=60):
+    rate = round(8363 * 2**((rel + finetune/128 + 12)/12)).
+    relative_note and finetune are signed bytes.
+    """
+    import math
+    return round(_XMP_REFERENCE_RATE * 2 ** (
+        (relative_note + finetune / 128.0 + 12) / 12))
+
+
+def _it_header_info(data):
+    """Per-sample header info for an IT file, or None if not IT.
+
+    Reads the sample-offset table from the file header, then each
+    80-byte IMPS sample header.  Offsets are trackmod's own record
+    (trackers/it/layout/sample.py): flags @18, default_volume @19,
+    name @20 (26 bytes), convert @46, length @48, loop_begin @52,
+    loop_end @56, c5speed @60, sample_pointer @72.  Each entry is
+    {rate, name, volume, stereo, offset}; empty slots (offset 0,
+    or a header past the end of the file, which trackmod reads as
+    empty) get a placeholder.
+    """
+    import struct
+    if data[:4] != b"IMPM" or len(data) < 0xC0:
+        return None
+    ordnum, insnum, smpnum, _patnum = struct.unpack_from("<HHHH", data, 0x20)
+    base = 0xC0 + ordnum + 4 * insnum
+    out = []
+    for i in range(smpnum):
+        off = base + 4 * i
+        if off + 4 > len(data):
+            return None
+        so = struct.unpack_from("<I", data, off)[0]
+        if so == 0 or so + 80 > len(data):
+            out.append({"rate": _XMP_REFERENCE_RATE, "name": "",
+                        "volume": 0, "stereo": False, "offset": 0,
+                        "format": "it"})
+            continue
+        hdr = data[so:so + 80]
+        if hdr[:4] != b"IMPS":
+            return None
+        c5 = struct.unpack_from("<I", hdr, 60)[0]
+        out.append({
+            "format": "it",
+            "rate": c5 if c5 > 0 else _XMP_REFERENCE_RATE,
+            "name": _decode_name(hdr[20:46]),
+            "volume": hdr[19],
+            # IT sample-header flags (trackmod's SampleFlag): bit 0
+            # data, bit 1 16-bit, bit 2 STEREO, bit 3 compressed,
+            # bit 4 loop.  So stereo is 0x04, not 0x02 — 0x02 is
+            # the 16-bit bit, and using it routes every 16-bit
+            # sample through trackmod's slow read_sample.
+            "stereo": bool(hdr[18] & 0x04),
+            "offset": so,
+        })
+    return out
+
+
+def _s3m_header_info(data):
+    """Per-sample header info for an S3M file, or None if not S3M.
+
+    Instruments are found via the parapointer table, which sits
+    after the 96-byte header AND the order table (ordnum bytes):
+    insnum 2-byte entries, each *16 is a file offset.  Each
+    80-byte instrument record (trackers/s3m/layout/instrument.py):
+    length @16, loop_begin @20, loop_end @24, volume @28, pack
+    @30, flags @31, c2spd @32, name @48 (28 bytes).  S3M
+    instruments are samples 1:1.
+    """
+    import struct
+    if len(data) < 0x60 or data[0x2C:0x30] != b"SCRM":
+        return None
+    _ordnum, insnum, _patnum = struct.unpack_from("<HHH", data, 0x20)
+    # The order table (ordnum bytes) sits between the 96-byte header
+    # and the parapointer tables; the instrument parapointers follow
+    # it, not the header directly.
+    base = 0x60 + _ordnum
+    out = []
+    for i in range(insnum):
+        off = base + 2 * i
+        if off + 2 > len(data):
+            return None
+        so = struct.unpack_from("<H", data, off)[0] * 16
+        if so == 0 or so + 80 > len(data):
+            out.append({"rate": _XMP_REFERENCE_RATE, "name": "",
+                        "volume": 0, "stereo": False, "offset": 0,
+                        "format": "s3m"})
+            continue
+        hdr = data[so:so + 80]
+        c2 = struct.unpack_from("<I", hdr, 32)[0]
+        out.append({
+            "format": "s3m",
+            "rate": c2 if c2 > 0 else _XMP_REFERENCE_RATE,
+            "name": _decode_name(hdr[48:76]),
+            "volume": hdr[28],
+            "stereo": bool(hdr[31] & 0x02),
+            "offset": so,
+        })
+    return out
+
+
+def _song_name(data):
+    """A module's song name from its file header, the way trackmod reads it.
+
+    libxmp replaces high bytes with '.', so its song name differs
+    from trackmod's (latin-1) on names with accented characters
+    ("MEL  úNúEúMúEúSúIúSú" vs "MEL  .N.E.M.E.S.I.S.").
+    Returns None when the format is not recognised.
+    """
+    if data[:4] == b"IMPM":
+        return _decode_name(data[4:30])
+    if data[:17] == b"Extended Module: ":
+        return _decode_name(data[17:37])
+    if len(data) >= 0x30 and data[0x2C:0x30] == b"SCRM":
+        return _decode_name(data[0:28])
+    return None
+
+
+def _xm_header_info(data):
+    """Per-sample header info for an XM file, or None if not XM.
+
+    Walks the file: 336-byte header, then each pattern (9-byte
+    header + packed data), then each instrument.  An instrument
+    header is 263 bytes when it carries samples (keymap +
+    envelopes) and 29 when it is an empty stub, and the size field
+    says which; the sample headers follow the instrument header,
+    each sample_header_size bytes (the field at offset 29, 40 in
+    XM 1.04).  Sample header layout is trackmod's
+    (trackers/xm/layout/sample.py): length @0, loop_begin @4,
+    loop_length @8, volume @12, finetune @13 (signed), type @14,
+    panning @15, relative_note @16 (signed), name @18 (22 bytes).
+    XM samples are never stereo.
+    """
+    import struct
+    if data[:17] != b"Extended Module: " or len(data) < 336:
+        return None
+    npat, ninst = struct.unpack_from("<HH", data, 70)
+    pos = 336
+    for _ in range(npat):
+        if pos + 9 > len(data):
+            return None
+        plen, _ptype, _rows, packed = struct.unpack_from("<IBHH", data, pos)
+        pos += plen + packed
+        if pos > len(data):
+            return None
+    out = []
+    for _ in range(ninst):
+        if pos + 29 > len(data):
+            return None
+        hsize = struct.unpack_from("<I", data, pos)[0]
+        nsm = struct.unpack_from("<H", data, pos + 27)[0]
+        if hsize < 29 or pos + hsize > len(data):
+            return None
+        # The instrument header is 263 bytes when it carries samples
+        # (keymap + envelopes) and 29 when it is an empty stub, and
+        # the size field says which; the sample headers follow the
+        # header, each sample_header_size bytes (the field at
+        # offset 29, 40 in XM 1.04).  Trusting a fixed 29 here is
+        # wrong in both directions: it lands inside the keymap of
+        # a full header and past the end of a stub.
+        if hsize >= 33:
+            shsize = struct.unpack_from("<I", data, pos + 29)[0]
+        else:
+            shsize = 40
+        if shsize < 40 or shsize > 64:
+            shsize = 40
+        spos = pos + hsize
+        data_skip = 0
+        for _ in range(nsm):
+            if spos + shsize > len(data):
+                return None
+            hdr = data[spos:spos + shsize]
+            finetune = struct.unpack_from("<b", hdr, 13)[0]
+            rel = struct.unpack_from("<b", hdr, 16)[0]
+            out.append({
+                "format": "xm",
+                "rate": _xm_rate(rel, finetune),
+                "name": _decode_name(hdr[18:40]),
+                "volume": hdr[12],
+                "stereo": False,
+                "offset": spos,
+            })
+            # The sample waveforms follow the sample headers, then
+            # the next instrument.  The length field counts bytes
+            # of waveform (trackmod's stored_bytes), so the skip is
+            # the sum of the length fields, whatever the depth.
+            data_skip += struct.unpack_from("<I", hdr, 0)[0]
+            spos += shsize
+        pos = spos + data_skip
+    return out
+
+
+def _header_info(data):
+    """Per-sample header info (rate, name, volume, stereo, offset).
+
+    Tries the IT, S3M and XM readers in turn; returns None when
+    none recognises the file (the caller then uses libxmp's own
+    values and the nominal rate).
+    """
+    for reader in (_it_header_info, _s3m_header_info, _xm_header_info):
+        info = reader(data)
+        if info is not None:
+            return info
+    return None
+
+
+def _xmp_read_module(lib, data):
+    """(song_name, [raw sample, ...]) for `data` via libxmp.
+
+    `data` is the module file's bytes.  The module is loaded from
+    memory so the caller reads the file once (the same bytes are
+    also used for the header info above).  Each raw sample is a
+    dict: name (libxmp's, latin-1, unstripped), length (frames),
+    lps/lpe (loop points), flg, data (raw PCM bytes).  A stereo
+    sample's data is one channel's worth here (libxmp loads the
+    left channel only); the wrapper replaces stereo samples via
+    trackmod below.
+    Reads are by raw address + struct.unpack — never ctypes
+    Structure views: xmp_get_module_info writes a 56-byte struct,
+    and a truncated Structure declaration overflows the heap and
+    segfaults later at GC (found while probing, 2026-12-06).
+    Offsets from /usr/include/xmp.h (libxmp 4.6):
+      module_info: mod pointer @24 (struct is 56 bytes)
+      module: name[64] @0, smp @144, xxs pointer @192
+      sample (56 bytes): name[32] @0, len @32, lps @36, lpe @40,
+        flg @44, data pointer @48
+    """
+    import ctypes
+    import struct
+    buf = ctypes.create_string_buffer(data, len(data))
+    ctx = lib.xmp_create_context()
+    if not ctx:
+        raise RuntimeError("libxmp: xmp_create_context failed")
+    try:
+        ret = lib.xmp_load_module_from_memory(
+            ctx, ctypes.cast(buf, ctypes.c_void_p), len(data))
+        if ret != 0:
+            raise RuntimeError(f"libxmp: load failed ({ret})")
+        info = ctypes.create_string_buffer(64)  # real struct: 56 bytes
+        lib.xmp_get_module_info(ctx, info)
+        mod_addr = struct.unpack_from("<Q", info.raw, 24)[0]
+        mod_raw = ctypes.string_at(mod_addr, 200)
+        song_name = mod_raw[:64].split(b"\x00")[0].decode("latin-1")
+        smp = struct.unpack_from("<i", mod_raw, 144)[0]
+        xxs_addr = struct.unpack_from("<Q", mod_raw, 192)[0]
+        samples = []
+        for i in range(smp):
+            s_raw = ctypes.string_at(xxs_addr + i * 56, 56)
+            name = s_raw[:32].split(b"\x00")[0].decode("latin-1")
+            ln, lps, lpe, flg = struct.unpack_from("<iiii", s_raw, 32)
+            data_ptr = struct.unpack_from("<Q", s_raw, 48)[0]
+            nbytes = ln * (2 if (flg & _XMP_SAMPLE_16BIT) else 1)
+            pcm = bytes(ctypes.string_at(data_ptr, nbytes)) \
+                if data_ptr and nbytes else b""
+            samples.append({"name": name, "length": ln, "lps": lps,
+                            "lpe": lpe, "flg": flg, "data": pcm})
+        return song_name, samples
+    finally:
+        lib.xmp_release_module(ctx)
+        lib.xmp_free_context(ctx)
+
+
+def _libxmp_sample(r, h):
+    """A sample dict in parse_trackmod's shape, from libxmp's raw sample.
+
+    `r` is libxmp's raw sample; `h` is the header info for this
+    slot (rate, name, volume), or None when the headers could not
+    be read.  The float PCM is trackmod's dequantize scale
+    (int/128 for 8-bit, int/32768 for 16-bit), so the hash below
+    reproduces trackmod's exactly.
+    """
+    flg = r["flg"]
+    if flg & _XMP_SAMPLE_16BIT:
+        pcm = np.frombuffer(r["data"], dtype="<i2").astype(np.float64) \
+            / 32768.0
+    else:
+        pcm = np.frombuffer(r["data"], dtype=np.int8).astype(np.float64) \
+            / 128.0
+    hash_bytes = np.round(
+        np.clip(pcm, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+    if h is not None:
+        name, rate, volume = h["name"], h["rate"], h["volume"]
+    else:
+        name, rate, volume = r["name"].strip(), int(NOMINAL_RATE), 0
+    if flg & _XMP_SAMPLE_LOOP:
+        loop_start = r["lps"]
+        loop_len = max(0, r["lpe"] - r["lps"])
+    else:
+        loop_start, loop_len = 0, 0
+    return {
+        "name": name,
+        "length": len(pcm), "finetune": 0,
+        "volume": int(volume),
+        "loop_start": int(loop_start),
+        "loop_len": int(loop_len),
+        "data": pcm * 128.0,
+        "rate": int(rate),
+        "hash_bytes": hash_bytes,
+    }
+
+
+def _trackmod_stereo_sample(data, offset):
+    """One IT sample via trackmod, for stereo samples libxmp cannot do.
+
+    Returns a sample dict in parse_trackmod's shape, or None when
+    trackmod cannot read it (the caller then uses libxmp's data,
+    which is the left channel only).
+    """
+    try:
+        from trackmod.trackers.it.samples.parser import read_sample
+        from trackmod.core.repairs.report import Repairs
+        s = read_sample(data, offset=offset, subject="libxmp fallback",
+                        repairs=Repairs())
+    except Exception:
+        return None
+    pcm = np.asarray(s.pcm, dtype=np.float64)
+    if pcm.ndim == 2:
+        pcm = pcm.mean(axis=1)
+    pcm = pcm.ravel()
+    hash_bytes = np.round(
+        np.clip(pcm, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+    loop = s.loop
+    loop_start = int(loop.begin) if loop is not None else 0
+    loop_end = int(loop.end) if loop is not None else 0
+    return {
+        "name": str(s.name or "").strip(),
+        "length": len(pcm), "finetune": int(getattr(s, "finetune", 0) or 0),
+        "volume": int(s.volume or 0),
+        "loop_start": loop_start,
+        "loop_len": max(0, loop_end - loop_start),
+        "data": pcm * 128.0,
+        "rate": int(s.rate) if s.rate else _XMP_REFERENCE_RATE,
+        "hash_bytes": hash_bytes,
+    }
+
+
+def parse_libxmp(path):
+    """Return (song_name, [sample, ...]) for .xm/.s3m/.it via libxmp.
+
+    Same shape as parse_trackmod (name, data in int8 scale, length,
+    loop_start, loop_len, rate, volume, finetune, hash_bytes), so
+    the scan, the AI pass and the fingerprint code work unchanged.
+    libxmp is the fast path; the sample rate, name and volume come
+    from the file headers (see _header_info), and stereo IT samples
+    fall back to trackmod's read_sample for that one sample (libxmp
+    loads only the left channel).  Raises when libxmp is not
+    installed or the module will not load — the caller falls back
+    to parse_trackmod.
+    """
+    lib = _load_libxmp()
+    if lib is None:
+        raise RuntimeError("libxmp is not installed")
+    with open(path, "rb") as f:
+        data = f.read()
+    song_name, raw = _xmp_read_module(lib, data)
+    hdr_name = _song_name(data)
+    if hdr_name is not None:
+        song_name = hdr_name
+    info = _header_info(data)
+    samples = []
+    for i, r in enumerate(raw):
+        h = info[i] if info is not None and i < len(info) else None
+        if h is not None and h.get("stereo"):
+            if h.get("format", "it") == "it":
+                s = _trackmod_stereo_sample(data, h["offset"])
+                if s is not None:
+                    samples.append(s)
+                    continue
+            # A stereo sample in a format without a per-sample
+            # trackmod fallback: give up on libxmp for this module
+            # so the whole thing goes through trackmod instead.
+            raise RuntimeError("libxmp: stereo sample in non-IT module")
+        samples.append(_libxmp_sample(r, h))
+    return song_name.strip(), samples
+
+
+def _parse_module(path):
+    """(song_name, [sample, ...]) for a module, by extension and contents.
+
+    .mod goes through parse_mod (hand-rolled, exact, fast); a .mod
+    that is not really a MOD falls through to the content-based
+    parsers.  .xm/.s3m/.it (and misnamed .mod) go through libxmp
+    when it is available, else trackmod.  Raises when no parser
+    can read the file, so the caller's skip logic still applies.
+    This is the single dispatch point: the scan and
+    _extract_sample_audio both use it.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".mod":
+        try:
+            return parse_mod(path)
+        except Exception:
+            pass  # misnamed: fall through to content-based parsers
+    try:
+        return parse_libxmp(path)
+    except Exception:
+        return parse_trackmod(path)
 
 
 def unlooped(data, loop_start, loop_len):
@@ -855,8 +1353,8 @@ def _extract_sample_audio(db, sample_sha, module_cache=None):
     audio is float64 in the int8 scale the rest of this file uses.
     Prefers the stored WAV when it exists on disk; otherwise
     re-extracts the sample from its first recorded occurrence by
-    re-parsing that source module (MOD via parse_mod, XM/S3M/IT
-    via trackmod).  Returns None when the audio cannot be got
+    re-parsing that source module (_parse_module: MOD via parse_mod,
+    XM/S3M/IT via libxmp or trackmod).  Returns None when the audio
     either way — e.g. a --no-wav DB whose source module has since
     moved — and the caller skips that sample with a note.
 
@@ -898,14 +1396,7 @@ def _extract_sample_audio(db, sample_sha, module_cache=None):
             pass
     if samples is None:
         try:
-            ext = os.path.splitext(path)[1].lower()
-            if ext == ".mod":
-                try:
-                    _, samples = parse_mod(path)
-                except Exception:  # noqa: BLE001 - misnamed module fallback
-                    _, samples = parse_trackmod(path)
-            else:
-                _, samples = parse_trackmod(path)
+            _, samples = _parse_module(path)
         except Exception:  # noqa: BLE001 - source unreadable, skip sample
             return None
         if module_cache is not None:
@@ -2105,10 +2596,11 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         _save_walk_cache(mod_files)
         print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
               f"{len(mod_files)} modules found in {time.time() - _w0:.1f}s")
-        # (.mod is parsed by parse_mod; .xm/.s3m/.it by trackmod if it is
-        #  installed, otherwise skipped with a note.  Other tracker
-        #  formats — OctaMED .okt/.med, .stm, etc. — are not collected
-        #  at all: see the module docstring.)
+        # (Modules are parsed by _parse_module: .mod by parse_mod,
+        #  .xm/.s3m/.it by libxmp when it is installed, else trackmod;
+        #  a file neither can read is skipped with a note.  Other
+        #  tracker formats — OctaMED .okt/.med, .stm, etc. — are not
+        #  collected at all: see the module docstring.)
     if limit:
         # A bounded run, for timing tests: process only the first
         # N modules of the (walked or cached) list.  The walk
@@ -2193,16 +2685,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             continue
         _t = time.time()
         try:
-            ext = os.path.splitext(path)[1].lower()
-            if ext == ".mod":
-                try:
-                    song_name, samples = parse_mod(path)
-                except Exception:
-                    # A .mod that is not really a MOD (misnamed XM,
-                    # etc.): let trackmod read it by contents.
-                    song_name, samples = parse_trackmod(path)
-            else:
-                song_name, samples = parse_trackmod(path)
+            song_name, samples = _parse_module(path)
         except Exception as e:  # noqa: BLE001 - report and move on
             print(f"  skip {path}: {e}", file=sys.stderr)
             continue
