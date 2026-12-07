@@ -285,7 +285,13 @@ change: the first version also passed `sampling_rate=16000` to
 16 kHz for ndarray input), so it raised `TypeError:
 WhisperModel.transcribe() got an unexpected keyword argument
 'sampling_rate'`. That argument was removed; the array is 16 kHz
-by construction.
+by construction. A third one, from `classify`: CLAP's feature
+extractor was trained at 48 kHz and raises instead of resampling
+if the input rate is anything else — `ValueError: ... was trained
+using a sampling rate of 48000 ... and not 8287` for a MOD sample.
+`classify_file()` now resamples the audio to 48 kHz itself and
+passes 48000 to the processor; verified with a stub extractor
+that rejects any other rate.
 
 ## Transcribing / labelling samples already in the DB
 

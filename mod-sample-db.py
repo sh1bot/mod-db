@@ -529,7 +529,20 @@ def classify_file(wav_path, prompts=CLAP_PROMPTS):
     proc, model = _CLAP_MODEL
     import soundfile as sf
     audio, sr = sf.read(wav_path)
-    inputs = proc(text=prompts, audio=audio, sampling_rate=sr,
+    if audio.ndim > 1:  # stereo: downmix to mono
+        audio = audio.mean(axis=1)
+    # CLAP's feature extractor was trained at 48 kHz and raises
+    # (rather than resampling) if the input rate is anything
+    # else — e.g. "was trained using a sampling rate of 48000.
+    # Please make sure that the provided raw_speech input was
+    # sampled with 48000 and not 8287".  Our WAVs are at the
+    # sample's own rate (8,287 Hz for MODs, up to 44.1 kHz), so
+    # resample to 48 kHz here and tell the processor that rate.
+    if sr != 48000 and len(audio) > 1:
+        n_out = max(1, int(round(len(audio) * 48000 / sr)))
+        audio = np.interp(np.linspace(0, len(audio) - 1, n_out),
+                          np.arange(len(audio)), audio)
+    inputs = proc(text=prompts, audio=audio, sampling_rate=48000,
                   return_tensors="pt", padding=True).to("cuda")
     with torch.no_grad():
         scores = model(**inputs).logits_per_audio.softmax(dim=-1)[0]
