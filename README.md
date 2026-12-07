@@ -9,10 +9,24 @@ speech transcription (Parakeet / Whisper) and instrument labelling
 
 `mod-sample-db.py /path/to/mods --db mods.db --out samples/`
 
-- Parses 31-sample (M.K. etc.) and 15-sample MODs, extracts each
-  sample once, unlooped (one pass through the loop), as 16-bit WAV.
-- Exact duplicates by SHA-256 of the raw sample bytes, with every
-  occurrence recorded (which MOD, which slot, sample name, volume).
+- Parses tracker modules, not just .mod: **.mod** (ProTracker /
+  SoundTracker, 31- and 15-sample, hand-rolled parser in the file),
+  **.xm** (FastTracker II), **.s3m** (Scream Tracker 3) and **.it**
+  (Impulse Tracker) via the `trackmod` library
+  (`pip install trackmod`, Python 3.12+). Without trackmod, .mod
+  still works and the other formats are skipped with a note.
+  **Not supported:** OctaMED (.okt/.med), .stm and other legacy
+  formats — trackmod does not read them, and they are not collected
+  by the walk. If your collection is heavy on those, they are the
+  next gap.
+- Extracts each sample once, unlooped (one pass through the loop),
+  as 16-bit WAV — at the sample's own rate (MOD ~8,287 Hz, XM/S3M/IT
+  up to 44.1 kHz), stereo IT samples downmixed to mono.
+- Exact duplicates by SHA-256 — of the raw sample bytes for MOD,
+  of 16-bit quantised PCM for XM/S3M/IT (trackmod hands over
+  normalised float PCM, not file bytes, so the hash is over that)
+  — with every occurrence recorded (which module, which slot,
+  sample name, volume).
 - Near duplicates by the time-normalised waveform fingerprint only,
   cosine ≥ 0.92 (see "Verified on real MODs" below for why the
   spectral fingerprint is stored but not used for grouping).
@@ -45,6 +59,20 @@ would have missed it (0.198), the waveform fingerprint catches it.
 A second run over the same tree scanned 0 new MODs (incremental
 skip works).
 
+## Verified on real XM/S3M/IT (Mod Archive, 16 modules, 277 samples)
+
+Downloaded 6 .xm, 6 .it and 4 .s3m from Mod Archive's random list.
+trackmod loaded all 16; the scan recorded 16 modules, 419 slots
+(136 empty — instruments with no PCM, e.g. AdLib, or empty slots),
+277 unique samples, 283 occurrences, and 1 near-duplicate pair.
+WAVs are written at each sample's own rate (44.1 kHz and 8,363 Hz
+seen in the same batch), and a `--similar-wav` round-trip on one
+of them finds itself at similarity 1.000. Without trackmod
+installed, the same tree still scans its .mod files and skips the
+others with a clear `No module named 'trackmod'` note. MOD
+regression: the 20-MOD batch still gives exactly 20 mods, 299
+samples and the same 4 near-duplicate pairs.
+
 ## Verified on real MODs (Mod Archive, 20 MODs, 299 samples)
 
 The synthetic test hid a real-data failure. With the original
@@ -70,9 +98,10 @@ only quantisation noise on near-constant spectra.
 
 Without `--no-wav`, one 16-bit WAV per *unique* sample — deduplicated,
 so a sample reused in 50 MODs is written once, not 50 times. Each
-WAV is unlooped (one pass through the loop), at the MOD's native
-~8,287 Hz, so it is about 16 KB per second of audio, or roughly
-twice the raw 8-bit sample data plus a 44-byte header. The 20-MOD
+WAV is unlooped (one pass through the loop), at the sample's own
+rate (MOD ~8,287 Hz, XM/S3M/IT up to 44.1 kHz), so it is about
+16 KB per second of audio at 8 kHz, or roughly twice the raw 8-bit
+sample data plus a 44-byte header for MOD samples. The 20-MOD
 test batch: 299 unique samples, 4,849,550 raw bytes, 9,712,256 bytes
 of WAVs (~9.7 MB).
 

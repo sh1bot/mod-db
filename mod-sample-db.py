@@ -1,11 +1,34 @@
 #!/usr/bin/env python3
-"""mod-sample-db.py -- build a database of ProTracker MOD samples.
+"""mod-sample-db.py -- build a database of tracker module samples.
 
 Stage 1 (this file, no model downloads, no GPU):
-  parse .MOD files, extract the embedded 8-bit samples, write them out as
-  16-bit WAVs, and deduplicate them.
+  parse tracker modules, extract the embedded samples, write them
+  out as 16-bit WAVs, and deduplicate them.
 
-  * exact duplicates: SHA-256 of the raw sample bytes
+  Formats:
+  * .mod  -- ProTracker / SoundTracker, hand-rolled parser in this
+             file (parse_mod).  Keeps the exact raw 8-bit bytes, so
+             exact dedup is by the file bytes themselves.
+  * .xm / .s3m / .it -- FastTracker II, Scream Tracker 3, Impulse
+             Tracker, via the `trackmod` library
+             (pip install trackmod, Python 3.12+).  trackmod reads
+             the format from the file contents, not the extension,
+             and gives each sample as normalised float PCM with its
+             own rate, so stereo samples are downmixed to mono and
+             16-bit samples are kept at 16-bit precision for the
+             exact hash (int16 quantised PCM, not the file bytes).
+             Compressed IT samples are decompressed by trackmod;
+             AdLib/OPL instruments (no PCM at all) have no sample
+             to extract and are skipped.  If trackmod is not
+             installed, .xm/.s3m/.it files are skipped with a note.
+  * NOT supported: OctaMED (.okt/.med), SoundTracker .stm, and
+             other legacy formats — trackmod does not read them,
+             and this file does not parse them.  They are not
+             collected by the walk at all, so if your collection
+             is heavy on those, they are the next gap to close.
+
+  * exact duplicates: SHA-256 of the raw sample bytes (MOD) or of
+    the quantised PCM (XM/S3M/IT, see above)
   * near duplicates (resampled / amplified / attenuated / clipped):
     the time-normalised waveform fingerprint only, cosine >=
     --near-threshold (default 0.92).  Two fingerprints are stored:
@@ -63,7 +86,9 @@ for search-by-example.  LIKE is fast enough for tens of thousands of
 samples; if the collection grows past that, add an FTS5 table on
 transcripts.text rather than changing the storage format.
 
-Requires: Python 3.10+, numpy, scipy (for the fingerprint FFT frames).
+Requires: Python 3.10+, numpy.  .xm/.s3m/.it need `trackmod`
+(pip install trackmod, Python 3.12+) — without it those files are
+skipped with a note, and .mod still works.
 Transcription/classification need their own packages, installed only
 on the machine that runs those stages.
 """
@@ -88,6 +113,8 @@ FPRINT_BANDS = 16              # log-spaced spectral bands
 
 MAGICS_31 = {b"M.K.", b"M!K!", b"FLT4", b"4CHN", b"6CHN", b"8CHN",
              b"CD81", b"OKTA", b"8CHN", b"FLT8"}
+
+MODULE_EXTS = {".mod", ".xm", ".s3m", ".it"}
 
 # ---------------------------------------------------------------- MOD parsing
 
@@ -139,6 +166,53 @@ def parse_mod(path):
         if len(arr) < n:
             arr = np.pad(arr, (0, n - len(arr)))
         s["data"] = arr
+    return song_name, samples
+
+
+def parse_trackmod(path):
+    """Return (song_name, [sample, ...]) for .xm/.s3m/.it via trackmod.
+
+    Each sample dict matches parse_mod's shape, with two additions:
+    "rate" (the sample's own playback rate in Hz, for fingerprint
+    resampling and the WAV header) and "hash_bytes" (16-bit
+    quantised PCM, used for exact dedup instead of the int8 bytes,
+    because trackmod hands us normalised float PCM, not file bytes).
+
+    "data" is float64 in the same int8 scale parse_mod uses
+    (-128..127), so fingerprint(), unlooped() and write_wav()
+    work unchanged: for 8-bit sources the values are exact
+    integers; for 16-bit sources they carry the finer steps.
+    Stereo samples (IT) are downmixed to mono by averaging the
+    channels — the DB, fingerprints and WAVs are mono throughout.
+    """
+    import warnings
+    from pathlib import Path
+    from trackmod import load_module
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        module = load_module(Path(path))
+    song_name = str(module.song.name or "").strip()
+    samples = []
+    for s in module.song.voices.samples:
+        pcm = np.asarray(s.pcm, dtype=np.float64)
+        if pcm.ndim == 2:  # stereo: downmix to mono
+            pcm = pcm.mean(axis=1)
+        pcm = pcm.ravel()
+        hash_bytes = np.round(
+            np.clip(pcm, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+        loop = s.loop
+        loop_start = int(loop.begin) if loop is not None else 0
+        loop_end = int(loop.end) if loop is not None else 0
+        samples.append({
+            "name": str(s.name or "").strip(),
+            "length": len(pcm), "finetune": int(s.finetune or 0),
+            "volume": int(s.volume or 0),
+            "loop_start": loop_start,
+            "loop_len": max(0, loop_end - loop_start),
+            "data": pcm * 128.0,
+            "rate": int(s.rate) if s.rate else int(NOMINAL_RATE),
+            "hash_bytes": hash_bytes,
+        })
     return song_name, samples
 
 
@@ -348,12 +422,19 @@ def classify_file(wav_path, prompts=CLAP_PROMPTS):
 # ---------------------------------------------------------------- search
 
 def _read_wav_mono(path):
-    """Read a 16-bit mono WAV written by write_wav() back to float64."""
+    """Read a 16-bit mono WAV written by write_wav() back to float64.
+
+    Returns (audio, rate): audio is in the int8 scale write_wav
+    stored (int16 / 256), rate is the WAV header's framerate, so
+    a --similar-wav search fingerprints it at the right rate
+    instead of assuming the MOD nominal rate.
+    """
     with wave.open(path, "rb") as w:
         n = w.getnframes()
+        rate = w.getframerate()
         raw = w.readframes(n)
     pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float64)
-    return pcm / 256.0  # write_wav stored int8 samples as int16 * 256
+    return pcm / 256.0, rate
 
 
 _SAMPLE_COLS = """
@@ -393,8 +474,8 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
     db = sqlite3.connect(db_path)
     if similar_sha or similar_wav:
         if similar_wav:
-            audio = _read_wav_mono(similar_wav)
-            target_wfp = waveform_fingerprint(audio)
+            audio, wav_rate = _read_wav_mono(similar_wav)
+            target_wfp = waveform_fingerprint(audio, src_rate=wav_rate)
         else:
             row = db.execute(
                 "SELECT waveform_fp FROM samples "
@@ -755,7 +836,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 if e.is_dir(follow_symlinks=False):
                     subdirs.append(e.path)
                 elif (e.is_file(follow_symlinks=False)
-                        and e.name.lower().endswith(".mod")):
+                        and os.path.splitext(e.name)[1].lower() in MODULE_EXTS):
                     mods.append(e.path)
             except OSError:
                 pass
@@ -777,16 +858,18 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             _now = time.time()
             if _now - _w_last >= 0.5:
                 _w_last = _now
-                print(f"\rFinding MODs: {_dirs} dirs, {_files} files, "
-                      f"{len(mod_files)} .mod so far "
+                print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
+                      f"{len(mod_files)} modules so far "
                       f"({_dirs / max(_now - _w0, 0.1):.0f} dirs/s, "
                       f"{_workers} workers)",
                       end="", flush=True)
     mod_files.sort()
-    print(f"\rFinding MODs: {_dirs} dirs, {_files} files, "
-          f"{len(mod_files)} .mod found in {time.time() - _w0:.1f}s")
-    # (only .mod is parsed by parse_mod; other tracker formats are
-    #  skipped with a note rather than mis-parsed)
+    print(f"\rFinding modules: {_dirs} dirs, {_files} files, "
+          f"{len(mod_files)} modules found in {time.time() - _w0:.1f}s")
+    # (.mod is parsed by parse_mod; .xm/.s3m/.it by trackmod if it is
+    #  installed, otherwise skipped with a note.  Other tracker
+    #  formats — OctaMED .okt/.med, .stm, etc. — are not collected
+    #  at all: see the module docstring.)
     stats = {"mods": 0, "mods_skipped": 0, "slots": 0, "empty_slots": 0,
              "unique_exact": 0, "new_samples": 0, "wav_bytes": 0}
     import time
@@ -810,7 +893,16 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             stats["mods_skipped"] += 1
             continue
         try:
-            song_name, samples = parse_mod(path)
+            ext = os.path.splitext(path)[1].lower()
+            if ext == ".mod":
+                try:
+                    song_name, samples = parse_mod(path)
+                except Exception:
+                    # A .mod that is not really a MOD (misnamed XM,
+                    # etc.): let trackmod read it by contents.
+                    song_name, samples = parse_trackmod(path)
+            else:
+                song_name, samples = parse_trackmod(path)
         except Exception as e:  # noqa: BLE001 - report and move on
             print(f"  skip {path}: {e}", file=sys.stderr)
             continue
@@ -822,16 +914,17 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             if s["length"] == 0 or len(s["data"]) == 0:
                 stats["empty_slots"] += 1
                 continue
-            raw = s["data"].astype(np.int8).tobytes()
+            raw = s.get("hash_bytes") or s["data"].astype(np.int8).tobytes()
             sha = hashlib.sha256(raw).hexdigest()
             if not db.execute("SELECT 1 FROM samples WHERE sha256=?",
                               (sha,)).fetchone():
                 audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
-                fp = fingerprint(audio)
-                wfp = waveform_fingerprint(audio)
+                rate = int(s.get("rate") or NOMINAL_RATE)
+                fp = fingerprint(audio, src_rate=rate)
+                wfp = waveform_fingerprint(audio, src_rate=rate)
                 if write_audio:
                     wav_path = os.path.join(out_dir, f"{sha[:16]}.wav")
-                    write_wav(wav_path, audio)
+                    write_wav(wav_path, audio, rate=rate)
                 else:
                     wav_path = None
                 db.execute(
@@ -848,7 +941,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                     if tmp_path is None:
                         fd, tmp_path = tempfile.mkstemp(suffix=".wav")
                         os.close(fd)
-                        write_wav(tmp_path, audio)
+                        write_wav(tmp_path, audio, rate=rate)
                     try:
                         if do_transcribe:
                             r = transcribe_file(tmp_path)
@@ -880,8 +973,12 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
     _raw_bytes = db.execute(
         "SELECT COALESCE(SUM(n_bytes), 0) FROM samples").fetchone()[0]
     stats["unique_sample_bytes"] = _raw_bytes
-    # A WAV is 16-bit, so 2 bytes per raw 8-bit sample byte, +44 header.
-    stats["wav_bytes_if_written"] = _raw_bytes * 2 + stats["unique_exact"] * 44
+    # A WAV is 16-bit, so 2 bytes per unlooped sample, +44 header.
+    # (n_bytes is the hash input — raw 8-bit bytes for MOD, 16-bit
+    # quantised PCM for XM/S3M/IT — so it is not the WAV size.)
+    _wav_samples = db.execute(
+        "SELECT COALESCE(SUM(n_samples), 0) FROM samples").fetchone()[0]
+    stats["wav_bytes_if_written"] = _wav_samples * 2 + stats["unique_exact"] * 44
     # near-duplicate grouping, waveform fingerprint only (see
     # group_samples for why the spectral fingerprint is not used).
     _, groups = group_samples(db, near_threshold)
@@ -898,7 +995,8 @@ def main(argv=None):
     if argv and argv[0] == "regroup":
         return main_regroup(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("root", help="directory tree of .MOD files")
+    ap.add_argument("root", help="directory tree of tracker modules "
+                                 "(.mod/.xm/.s3m/.it)")
     ap.add_argument("--db", required=True, help="SQLite database path")
     ap.add_argument("--out", required=False, default=None,
                     help="directory for extracted WAVs (not needed with --no-wav)")
