@@ -286,6 +286,20 @@ python3 mod-sample-db.py transcribe --db mods.db [--limit 50] [--force]
 python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force]
 ```
 
+**Running it in parallel with the scan:** yes — that is what it
+is for. Run the scan in one terminal and the transcribe/classify
+pass in another, in `--limit` batches (e.g. 50 at a time), and
+re-run it to pick up samples the scan indexed after the pass
+started — its pending list is a snapshot taken when it starts.
+The DB is in WAL mode with a 60-second lock timeout, and commits
+retry on a locked database, so the two writers take turns
+instead of crashing each other; verified with a scan and a stub
+transcribe pass running at the same time on the same DB (36
+modules, 575 samples, 20 transcripts, no lock errors). The
+scan is CPU-bound (fingerprinting) and the AI is GPU-bound, so
+they mostly use different hardware — expect the scan to slow
+somewhat from the shared CPU/disk, not to stall.
+
 Verified with a stub faster-whisper on a 36-module --no-wav test
 DB (so every sample had to be re-extracted from its source
 module): 5 transcribed, then a second run transcribed the next

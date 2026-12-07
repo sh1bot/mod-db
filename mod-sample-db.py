@@ -385,8 +385,40 @@ CLAP_PROMPTS = [
 ]
 
 
+def _commit_with_retry(db, tries=12, delay=5.0):
+    """Commit, retrying on a locked database.
+
+    The 60s connect timeout already makes SQLite wait for the
+    lock, but a very long writer transaction (a big MOD being
+    fingerprinted) can still outlast it.  Retrying the commit
+    for up to a minute is cheaper than losing the work and
+    crashing the whole pass — the transaction is still open,
+    so a failed commit attempt loses nothing.
+    """
+    import time as _time
+    for attempt in range(tries):
+        try:
+            db.commit()
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or attempt == tries - 1:
+                raise
+            _time.sleep(delay)
+    db.commit()
+
+
 def connect_db(path):
-    db = sqlite3.connect(path)
+    # timeout=60: with the scan and a DB-driven AI pass running in
+    # parallel, each holds a write transaction while it works (one
+    # MOD for the scan, one sample for the AI pass), so the other
+    # may have to wait for the lock.  The default 5s timeout is
+    # too short for a large MOD's fingerprinting pass.
+    # WAL mode: readers (search, the AI pass's pending query) are
+    # not blocked by the writer, and a crashed process cannot
+    # leave the DB locked the way a rollback journal can.
+    db = sqlite3.connect(path, timeout=60.0)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
     db.executescript(SCHEMA)
     return db
 
@@ -585,7 +617,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo"):
                     db.execute(
                         "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
                         (sha, "laion/clap-htsat-unfused", label, score))
-            db.commit()
+            _commit_with_retry(db)
             done += 1
         finally:
             try:
@@ -1243,7 +1275,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             db.execute(
                 "INSERT OR IGNORE INTO occurrences VALUES (NULL,?,?,?,?,?)",
                 (sha, mod_sha, slot, s["name"], s["volume"]))
-        db.commit()
+        _commit_with_retry(db)
     print()  # terminate the \r progress line before the summary
     stats["unique_exact"] = db.execute(
         "SELECT COUNT(*) FROM samples").fetchone()[0]
