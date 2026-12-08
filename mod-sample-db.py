@@ -74,7 +74,9 @@ Stage 2 (optional, on the GPU box -- needs installs, skipped cleanly here):
 
 The DB is SQLite, incremental: a MOD file whose SHA-256 is already
 recorded is skipped on re-runs.  Re-running never re-extracts or
-re-fingerprints an unchanged sample.
+re-fingerprints an unchanged sample.  New per-sample attributes
+added later are filled in by `backfill`, not by re-scanning
+(see below).
 
 Usage:
   python3 mod-sample-db.py /path/to/mods --db mods.db --out samples/
@@ -91,6 +93,20 @@ Usage:
   # re-derive near-duplicate groups from the stored fingerprints
   # (e.g. after a grouping-rule change) without re-scanning:
   python3 mod-sample-db.py regroup --db mods.db [--threshold 0.92]
+
+  # count sample names across modules: which names are attested
+  # by more than one file (and whether the same name means the
+  # same sound or many different ones).  Empty and filler names
+  # are excluded; see `names --help` for the filler rule:
+  python3 mod-sample-db.py names --db mods.db [--min-files 2] [--json]
+
+  # fill a derived per-sample attribute for samples already in
+  # the DB that lack it (the scan skips already-indexed modules,
+  # so a new attribute never reaches them from the scan): the
+  # pass re-parses each source module once and computes only
+  # that attribute — no re-hash, no re-fingerprint, no WAV, no
+  # AI.  Idempotent; --force recomputes:
+  python3 mod-sample-db.py backfill --db mods.db [--attribute rate]
 
   # run the AI stages over samples ALREADY in the DB (the scan
   # only runs them on first-indexed samples, so a later run with
@@ -875,7 +891,7 @@ CREATE TABLE IF NOT EXISTS file_index(
 CREATE TABLE IF NOT EXISTS samples(
   sha256 TEXT PRIMARY KEY, fingerprint BLOB, waveform_fp BLOB,
   n_bytes INT, n_samples INT,
-  loop_start INT, loop_len INT, wav_path TEXT);
+  loop_start INT, loop_len INT, wav_path TEXT, rate INT);
 CREATE TABLE IF NOT EXISTS occurrences(
   id INTEGER PRIMARY KEY AUTOINCREMENT, sample_sha TEXT, mod_sha TEXT,
   slot INT, sample_name TEXT, volume INT,
@@ -921,6 +937,27 @@ def _commit_with_retry(db, tries=12, delay=5.0):
     db.commit()
 
 
+def _migrate_schema(db):
+    """Bring an existing DB up to the current SCHEMA, in place.
+
+    CREATE TABLE IF NOT EXISTS only creates missing tables; it
+    does not add a column to a table that already exists.  So a
+    column added later (samples.rate, for the backfill) needs an
+    explicit ALTER TABLE here, guarded by PRAGMA table_info so
+    it is a no-op on a DB that already has it.  ALTER TABLE ADD
+    COLUMN is a schema-only change in SQLite — it does not
+    rewrite rows — so this is cheap even on a multi-million-row
+    DB, and existing rows get NULL for the new column, which is
+    exactly what the backfill treats as "missing".  Runs on
+    every connect_db, so any old DB is migrated the first time
+    any subcommand opens it.
+    """
+    cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
+    if cols and "rate" not in cols:
+        db.execute("ALTER TABLE samples ADD COLUMN rate INT")
+        db.commit()
+
+
 def connect_db(path):
     # timeout=60: with the scan and a DB-driven AI pass running in
     # parallel, each holds a write transaction while it works (one
@@ -934,6 +971,7 @@ def connect_db(path):
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.executescript(SCHEMA)
+    _migrate_schema(db)
     return db
 
 
@@ -2485,6 +2523,336 @@ def main_regroup(argv):
     return 0
 
 
+# Filler sample names: names that carry no information about the
+# instrument, so `names` does not count them.  A name is filler if:
+#   * it is empty or whitespace-only, or
+#   * it contains no alphanumeric character at all (a run of
+#     punctuation, e.g. '---------------------' or '.'), or
+#   * it is, case-insensitively, one of the generic placeholders
+#     below.
+# Deliberately NOT excluded: digits-only names ('808', '909', '303'
+# are real instrument names) and anything with a letter in it
+# ('kick', 'st-01:hihat2', author messages).  Counting is by the
+# exact name string (case-sensitive); 'Kick' and 'kick' are two
+# names.  The full rule is printed by `names` so nothing is
+# dropped silently; --show-filler lists the excluded names too.
+FILLER_NAMES = frozenset({
+    "untitled", "unnamed", "no name", "noname", "no-name", "sample",
+    "sound", "unknown", "none", "empty", "blank", "n/a", "na",
+    "no sample", "not named",
+})
+
+
+def _is_filler_name(name):
+    if name is None:
+        return True
+    s = name.strip()
+    if not s:
+        return True
+    if not any(c.isalnum() for c in s):
+        return True
+    return s.lower() in FILLER_NAMES
+
+
+def main_names(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py names",
+        description="Count sample names across modules: which names are "
+                    "attested by more than one file, and whether the same "
+                    "name means the same sound (one sample SHA) or many "
+                    "different sounds.  Each name is shown with the "
+                    "source module(s) it came from (path and song "
+                    "title), because a name attested by only one file "
+                    "is judged by its source, not by its count.  "
+                    "Empty and filler names are excluded unless "
+                    "--show-filler is given.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--min-files", type=int, default=2,
+                    help="report only names found in at least N distinct "
+                         "files (default 2)")
+    ap.add_argument("--limit", type=int, default=50,
+                    help="report at most N names (0 = all; default 50)")
+    ap.add_argument("--examples", type=int, default=2,
+                    help="source modules shown per name "
+                         "(0 = none; default 2).  The source is "
+                         "the point: a name attested by only one "
+                         "file is judged by where it came from, "
+                         "so each source is shown with its module "
+                         "path and song title")
+    ap.add_argument("--json", action="store_true",
+                    help="machine-readable JSON output")
+    ap.add_argument("--show-filler", action="store_true",
+                    help="include the filler names in the report too "
+                         "(marked as filler) instead of excluding them")
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    n_mods = db.execute("SELECT COUNT(*) FROM mods").fetchone()[0]
+    n_occ = db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
+    rows = db.execute(
+        "SELECT sample_name, COUNT(DISTINCT mod_sha) AS files, "
+        "COUNT(*) AS occ, COUNT(DISTINCT sample_sha) AS samples "
+        "FROM occurrences GROUP BY sample_name "
+        "ORDER BY files DESC, sample_name ASC").fetchall()
+    filler = []
+    kept = []
+    for name, files, occ, samples in rows:
+        entry = {"name": name, "files": files, "occurrences": occ,
+                 "samples": samples}
+        if _is_filler_name(name):
+            filler.append(entry)
+        else:
+            kept.append(entry)
+    reported = [e for e in kept if e["files"] >= args.min_files]
+    if args.show_filler:
+        reported = reported + [dict(e, filler=True) for e in filler
+                               if e["files"] >= args.min_files]
+        reported.sort(key=lambda e: (-e["files"], e["name"] or ""))
+    if args.limit:
+        reported = reported[:args.limit]
+    if args.examples:
+        for e in reported:
+            ex = db.execute(
+                "SELECT DISTINCT m.path, m.song_name FROM occurrences o "
+                "JOIN mods m ON m.mod_sha = o.mod_sha "
+                "WHERE o.sample_name IS ? ORDER BY m.path LIMIT ?",
+                (e["name"], args.examples)).fetchall()
+            # Each source is the module the name came from: its path
+            # plus its song title, so a singly-attested name can be
+            # judged by where it came from.
+            e["examples"] = [{"path": p[0], "song_name": p[1] or ""}
+                             for p in ex]
+    else:
+        for e in reported:
+            e["examples"] = []
+    db.close()
+    summary = {
+        "min_files": args.min_files,
+        "modules": n_mods,
+        "occurrences": n_occ,
+        "distinct_names": len(rows),
+        "filler_names": len(filler),
+        "filler_occurrences": sum(e["occurrences"] for e in filler),
+        # Singly-attested names are not a failure — whether one
+        # matters depends on its source — so the summary counts
+        # them explicitly instead of hiding them behind the
+        # --min-files filter.
+        "single_file_names": sum(1 for e in kept if e["files"] == 1),
+        "filler_rule": "empty/whitespace-only; no alphanumeric "
+                       "character; or case-insensitive placeholder: "
+                       + ", ".join(sorted(FILLER_NAMES)),
+        "reported": len(reported),
+    }
+    if args.json:
+        print(json.dumps({**summary,
+                          "filler_excluded": filler,
+                          "names": reported}, indent=2))
+        return 0
+    print(f"sample names in >= {args.min_files} files "
+          f"({n_mods} modules, {n_occ} occurrences, "
+          f"{len(rows)} distinct names; "
+          f"{len(filler)} filler names excluded, "
+          f"{summary['filler_occurrences']} occurrences; "
+          f"{summary['single_file_names']} non-filler names "
+          f"attested by exactly one file — list them with "
+          f"--min-files 1, judged by their source)")
+    print(f"filler = empty/whitespace-only, no alphanumeric character, "
+          f"or placeholder: {', '.join(sorted(FILLER_NAMES))}")
+    if not reported:
+        print("no names attested by that many files")
+        return 0
+    print(f"{'files':>6} {'occ':>6} {'samples':>7}  name")
+    for e in reported:
+        tag = " [filler]" if e.get("filler") else ""
+        line = (f"{e['files']:>6} {e['occurrences']:>6} "
+                f"{e['samples']:>7}  {e['name']!r}{tag}")
+        if e["examples"]:
+            label = "source:" if len(e["examples"]) == 1 else "sources:"
+            srcs = []
+            for s in e["examples"]:
+                one = s["path"]
+                if s["song_name"]:
+                    one += f' ("{s["song_name"]}")'
+                srcs.append(one)
+            line += f"  {label} " + ", ".join(srcs)
+        print(line)
+    return 0
+
+
+# ---------------------------------------------------------------- backfill
+
+def _backfill_rate(db, sha, module_cache):
+    """Native rate (Hz) for one sample: the rate
+    _extract_sample_audio reports for it — the first recorded
+    occurrence's header rate (IT c5speed, S3M c2spd, XM
+    finetune+relative note; MOD falls back to the 8287 Hz C-2
+    nominal rate), or the stored WAV's header rate when a WAV
+    exists (write_wav wrote it at that same rate).  Returns None
+    when the audio is unavailable, so the pass skips the sample
+    instead of storing a wrong value.  This is the same rate
+    the stored fingerprint was computed from: the scan
+    fingerprints a sample only on first sight, from its first
+    occurrence's rate, so storing that rate on the sample is
+    consistent with the fingerprint's existing one-rate-per-SHA
+    assumption.  (The rate is in principle per-occurrence — the
+    same audio can carry a different header rate in another
+    module — but the fingerprint already bakes in one rate per
+    SHA, so per-sample storage follows the assumption the DB
+    already makes.  Per-occurrence rates would need a new
+    column on `occurrences`, not on `samples`.)
+    """
+    got = _extract_sample_audio(db, sha, module_cache)
+    if got is None:
+        return None
+    return int(got[1])
+
+
+# Derived per-sample attributes that the scan did not always
+# store.  The scan skips modules already in the DB, so when a
+# new attribute is added here, samples indexed before it was
+# added never get it from the scan — the `backfill` subcommand
+# fills it in afterwards instead of re-scanning (which would
+# redo the hash, the two fingerprints, the WAV write and any AI
+# stage for every sample).
+#
+# To add an attribute, add one entry: the `samples` column to
+# fill (add it to SCHEMA and _migrate_schema first — a column
+# added to SCHEMA alone does not reach existing DBs), and a
+# compute function (db, sha, module_cache) -> value or None.
+# The compute gets the shared parsed-module cache (OrderedDict,
+# LRU cap 16, same as _extract_sample_audio), so samples
+# sharing a source module parse it once; it should compute
+# ONLY what the attribute needs (the rate compute above does
+# not need the audio at all — it takes the rate
+# _extract_sample_audio already resolved) and return None when
+# the sample's audio is unavailable (source module moved, slot
+# out of range), so the pass skips it instead of storing a
+# wrong value.  A sample is pending while its column is NULL;
+# --force recomputes it anyway.  The pass commits per sample
+# and is idempotent: a re-run with nothing pending does nothing.
+BACKFILL_ATTRS = {
+    "rate": {
+        "column": "rate",
+        "description": "native sample rate in Hz (first "
+                       "occurrence's header rate; MOD falls back "
+                       "to the 8287 Hz C-2 nominal rate)",
+        "compute": _backfill_rate,
+    },
+}
+
+
+def _backfill_pending(db, column, force=False):
+    """SHAs still missing `column`, ordered by source module.
+
+    The order is the same one _pending_shas uses for the AI
+    pass: the first recorded occurrence's module (lowest
+    occurrences.id), then SHA, so samples sharing a module are
+    processed together and the parsed-module cache reads each
+    module once instead of once per sample.  Samples with no
+    occurrence sort first on the NULL path.
+    """
+    where = "1" if force else f"s.{column} IS NULL"
+    return [r[0] for r in db.execute(
+        "SELECT s.sha256 FROM samples s "
+        "LEFT JOIN (SELECT sample_sha, MIN(id) AS fid FROM occurrences "
+        "           GROUP BY sample_sha) f ON f.sample_sha = s.sha256 "
+        "LEFT JOIN occurrences o ON o.id = f.fid "
+        "LEFT JOIN mods m ON m.mod_sha = o.mod_sha "
+        f"WHERE {where} ORDER BY m.path, s.sha256").fetchall()]
+
+
+def _backfill(db, attribute, limit=0, force=False):
+    """Fill one derived attribute for samples missing it.
+
+    attribute is a key of BACKFILL_ATTRS.  Follows the AI-pass
+    pattern (_ai_pass): a module-ordered pending list, the
+    parsed-module LRU cache so each module is parsed once, and
+    a per-sample commit (via _commit_with_retry, so a lock held
+    by a concurrent scan is waited out) — killing the pass
+    loses at most the sample in flight, and a re-run redoes
+    exactly the samples still missing the attribute.  It does
+    NOT redo the hash, the fingerprints, the WAV write or any
+    AI stage: the compute function derives only the attribute.
+    Returns (done, skipped, timing dict).
+    """
+    import time
+    from collections import OrderedDict
+
+    spec = BACKFILL_ATTRS.get(attribute)
+    if spec is None:
+        raise ValueError(
+            f"unknown backfill attribute {attribute!r}; available: "
+            + ", ".join(sorted(BACKFILL_ATTRS)))
+    column = spec["column"]
+    compute = spec["compute"]
+    pending = _backfill_pending(db, column, force=force)
+    if limit:
+        pending = pending[:limit]
+    module_cache = OrderedDict()
+    done = skipped = 0
+    extract_s = commit_s = 0.0
+    t0 = time.time()
+    for sha in pending:
+        t_e = time.time()
+        try:
+            value = compute(db, sha, module_cache)
+        except Exception as e:  # noqa: BLE001 - skip this sample
+            print(f"  backfill {attribute} failed for {sha[:16]}: {e}",
+                  file=sys.stderr)
+            value = None
+        extract_s += time.time() - t_e
+        if value is None:
+            skipped += 1
+            continue
+        t_c = time.time()
+        # The column name comes from the registry (hardcoded
+        # above), never from user input, so this is not a
+        # parameter-injection hole.
+        db.execute(f"UPDATE samples SET {column}=? WHERE sha256=?",
+                   (value, sha))
+        _commit_with_retry(db)
+        commit_s += time.time() - t_c
+        done += 1
+    wall = time.time() - t0
+    timing = {"wall_s": round(wall, 3),
+              "extract_s": round(extract_s, 3),
+              "commit_s": round(commit_s, 3),
+              "samples_per_s": round(done / wall, 2) if wall > 0 else 0.0,
+              "done": done, "skipped": skipped}
+    return done, skipped, timing
+
+
+def main_backfill(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py backfill",
+        description="Fill a derived per-sample attribute for "
+                    "samples already in the DB that lack it (see "
+                    "BACKFILL_ATTRS).  The scan skips already-indexed "
+                    "modules, so a new attribute never reaches them "
+                    "from the scan; this pass re-parses each source "
+                    "module once (parsed-module cache, module-ordered) "
+                    "and computes only that attribute — it does not "
+                    "redo the hash, the fingerprints, the WAV write "
+                    "or any AI stage.  Idempotent: a re-run with "
+                    "nothing pending does nothing.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--attribute", default="rate",
+                    choices=sorted(BACKFILL_ATTRS),
+                    help="which attribute to fill (default: rate)")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="only process this many samples (0 = all pending)")
+    ap.add_argument("--force", action="store_true",
+                    help="recompute samples that already have a value")
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    done, skipped, timing = _backfill(
+        db, args.attribute, limit=args.limit, force=args.force)
+    db.close()
+    print(json.dumps({"kind": "backfill", "attribute": args.attribute,
+                      "done": done, "skipped": skipped,
+                      "timing": timing}, indent=2))
+    return 0
+
+
 # ---------------------------------------------------------------- main scan
 
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
@@ -2718,9 +3086,9 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 else:
                     wav_path = None
                 _db_execute(
-                    "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?)",
                     (sha, fp.tobytes(), wfp.tobytes(), len(raw), len(audio),
-                     s["loop_start"], s["loop_len"], wav_path))
+                     s["loop_start"], s["loop_len"], wav_path, rate))
                 stats["new_samples"] += 1
                 stats["wav_bytes"] += (len(audio) * 2 + 44) if write_audio else 0
                 if do_transcribe or do_classify:
@@ -2840,6 +3208,10 @@ def main(argv=None):
         return main_search(argv[1:])
     if argv and argv[0] == "regroup":
         return main_regroup(argv[1:])
+    if argv and argv[0] == "names":
+        return main_names(argv[1:])
+    if argv and argv[0] == "backfill":
+        return main_backfill(argv[1:])
     if argv and argv[0] in ("transcribe", "classify", "both"):
         return main_ai(argv[1:], argv[0])
     ap = argparse.ArgumentParser(description=__doc__)

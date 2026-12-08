@@ -291,6 +291,72 @@ Verified on synthetic MODs (2 MODs, 5 unique samples): `--text`,
 `--json` all returned the expected hits, including the resampled
 vocal variant via `--similar-wav` at similarity 1.000.
 
+## Sample names
+
+Tracker formats name their samples, and the name is stored per
+occurrence (the same sound can carry different names in different
+modules, and the same name can label different sounds). `names`
+counts by the name string: distinct files, total occurrences, and
+distinct sample SHAs per name — the SHA count tells you whether
+"the same sound called X in many files" (one SHA) or "many
+different sounds all called X" (many SHAs):
+
+```
+python3 mod-sample-db.py names --db mods.db [--min-files 2] [--json]
+```
+
+Default is names attested by at least 2 distinct files, most files
+first. Empty and filler names are excluded and the exclusion is
+reported, not silent: a name is filler if it is empty or
+whitespace-only, contains no alphanumeric character at all (a run
+of punctuation, e.g. `---------------------`), or is a generic
+placeholder (`untitled`, `unnamed`, `no name`, `noname`, `sample`,
+`sound`, `unknown`, `none`, `empty`, `blank`, `n/a`, `na`,
+`no sample`, `not named` — case-insensitive). Digits-only names
+(`808`, `909`, `303`) are kept, as are author messages; those are
+almost always single-file, so `--min-files` keeps them out of the
+default report. `--show-filler` lists the excluded names too,
+marked as filler. Each name is shown with the source module(s) it
+came from — path and song title, `--examples N` of them (default 2,
+0 = none) — because a name attested by only one file is judged by
+its source, not by its count: singular attestation is not a
+failure. The header counts the non-filler names attested by
+exactly one file, and `--min-files 1` lists them with their
+sources. In `--json` output each source is a `{"path", "song_name"}`
+object, and the summary carries `single_file_names`.
+
+## Backfill
+
+The scan skips modules already in the DB, so when a new
+per-sample attribute is added, samples indexed before it was
+added never get it from the scan. `backfill` fills it in
+afterwards instead of re-scanning (which would redo the hash,
+the two fingerprints, the WAV write and any AI stage for every
+sample):
+
+```
+python3 mod-sample-db.py backfill --db mods.db [--attribute rate]
+```
+
+The pass is module-ordered with the parsed-module cache (each
+source module is parsed once), commits per sample, and is
+idempotent: a re-run with nothing pending does nothing;
+`--force` recomputes. The first attribute is the sample's
+native rate, stored as a `rate` column on `samples` — the
+first occurrence's header rate (MOD falls back to the 8287 Hz
+C-2 nominal rate). The rate is in principle per-occurrence,
+but the stored fingerprint already bakes in one rate per SHA
+(the scan fingerprints on first sight, from that occurrence's
+rate), so per-sample storage follows the assumption the DB
+already makes. New scans store the rate directly; existing
+DBs gain the column on first connect (a schema-only ALTER
+TABLE, cheap even on a large DB) and `backfill` fills it.
+To add another attribute, add one entry to `BACKFILL_ATTRS`
+in the script: the `samples` column (add it to SCHEMA and
+`_migrate_schema` first) and a compute function
+`(db, sha, module_cache) -> value or None` that derives only
+what the attribute needs.
+
 ## Not verified here
 
 The transcription and classification stages are written but not
