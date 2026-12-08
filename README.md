@@ -341,7 +341,10 @@ python3 mod-sample-db.py backfill --db mods.db [--attribute rate]
 The pass is module-ordered with the parsed-module cache (each
 source module is parsed once), commits per sample, and is
 idempotent: a re-run with nothing pending does nothing;
-`--force` recomputes. The first attribute is the sample's
+`--force` recomputes. It prints the pending count once the
+list is built, then a progress line (`[i/total] backfill
+done=N skipped=M (x samples/s)`) every 100 samples plus the
+final count. The first attribute is the sample's
 native rate, stored as a `rate` column on `samples` — the
 first occurrence's header rate (MOD falls back to the 8287 Hz
 C-2 nominal rate). The rate is in principle per-occurrence,

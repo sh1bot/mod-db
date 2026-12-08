@@ -2787,11 +2787,13 @@ def _backfill(db, attribute, limit=0, force=False):
     pending = _backfill_pending(db, column, force=force)
     if limit:
         pending = pending[:limit]
+    print(f"backfill {attribute}: {len(pending)} samples pending",
+          flush=True)
     module_cache = OrderedDict()
     done = skipped = 0
     extract_s = commit_s = 0.0
     t0 = time.time()
-    for sha in pending:
+    for i, sha in enumerate(pending, 1):
         t_e = time.time()
         try:
             value = compute(db, sha, module_cache)
@@ -2802,16 +2804,26 @@ def _backfill(db, attribute, limit=0, force=False):
         extract_s += time.time() - t_e
         if value is None:
             skipped += 1
-            continue
-        t_c = time.time()
-        # The column name comes from the registry (hardcoded
-        # above), never from user input, so this is not a
-        # parameter-injection hole.
-        db.execute(f"UPDATE samples SET {column}=? WHERE sha256=?",
-                   (value, sha))
-        _commit_with_retry(db)
-        commit_s += time.time() - t_c
-        done += 1
+        else:
+            t_c = time.time()
+            # The column name comes from the registry (hardcoded
+            # above), never from user input, so this is not a
+            # parameter-injection hole.
+            db.execute(f"UPDATE samples SET {column}=? WHERE sha256=?",
+                       (value, sha))
+            _commit_with_retry(db)
+            commit_s += time.time() - t_c
+            done += 1
+        # Progress is printed inline, the way the AI pass does
+        # it: a \r line every 100 samples plus the final count.
+        # It prints after the sample is processed, so done and
+        # skipped are the true counts for the [i/total] shown.
+        if i % 100 == 0 or i == len(pending):
+            print(f"\r[{i}/{len(pending)}] backfill done={done} "
+                  f"skipped={skipped} "
+                  f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
+                  end="", flush=True)
+    print()  # terminate the \r progress line before the summary
     wall = time.time() - t0
     timing = {"wall_s": round(wall, 3),
               "extract_s": round(extract_s, 3),
