@@ -1056,16 +1056,18 @@ class _Periodic:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        try:
-            if self._last_i is not None:
-                # Final line with the true (latest) state, then newline
-                # whether we finished or are unwinding on an exception.
-                self._stream.write("\r" + self._format_fn(self._last_i))
-                self._stream.write("\n")
-                self._stream.flush()
-                self._printed = True
-        finally:
-            return False  # do not suppress the exception, if any
+        if self._last_i is not None:
+            # Final line with the true (latest) state, then newline
+            # whether we finished or are unwinding on an exception.
+            self._stream.write("\r" + self._format_fn(self._last_i))
+            self._stream.write("\n")
+            self._stream.flush()
+            self._printed = True
+        # Do not suppress the exception, if any.  This must not be
+        # in a finally block: a return there swallows any exception
+        # raised by the writes above (Python 3.14 warns about it),
+        # which is the opposite of what this line is for.
+        return False
 
 
 def periodic(format_fn, *, min_interval=0.5, every=100, stream=None):
