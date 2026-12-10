@@ -148,6 +148,7 @@ import os
 import sqlite3
 import struct
 import sys
+import time
 import wave
 from collections import OrderedDict
 
@@ -862,6 +863,231 @@ def waveform_fingerprint(data, src_rate=NOMINAL_RATE, n_points=512):
 
 def cosine(a, b):
     return float(np.dot(a, b))
+
+
+# ------------------------------------------------------- Progress reporting
+#
+# Throttled progress reporting, shared by the scan, the AI pass and
+# backfill.  A small experiment first built in proactivity/periodic.py;
+# copied here verbatim so this single-file script stays self-contained.
+# format_fn takes ONE argument, a Progress object: i is the 1-based
+# item number, total is len(iterable) (None if it has no length) and
+# value is the current item.  Derived values are properties (percent,
+# elapsed, throughput, eta, elapsed_mmss, eta_mmss), so no call site
+# recomputes them.  The line prints with '\r' at most once per
+# min_interval seconds; the finally block re-prints the final line
+# with the last item as value, followed by '\n', on completion or
+# on exception.  An empty iterable prints nothing.
+def _mmss(seconds):
+    """Format seconds as a clock string: "2:30", "1:01:01", "--:--".
+
+    None (unknown) renders as "--:--". Under an hour it is M:SS;
+    at an hour or more it extends to H:MM:SS.
+    """
+    if seconds is None:
+        return "--:--"
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class Progress:
+    """One snapshot of a progress loop, passed to the format lambda.
+
+    i/total/value are the item number (1-based), the total (None if
+    the iterable has no length) and the current item. The derived
+    values are properties, so no call site recomputes them: percent,
+    elapsed (seconds), throughput (items/s), eta (seconds remaining,
+    None if it can't be estimated). The string versions are named
+    for their format (_mmss, the clock format), not _str, which
+    could be anything. The object holds the start time, so the
+    derived values use one consistent monotonic clock and the
+    lambda never touches time itself.
+    """
+
+    def __init__(self, i, total, value, t0):
+        self.i = i
+        self.total = total
+        self.value = value
+        self._t0 = t0
+
+    @property
+    def percent(self):
+        if not self.total:
+            return 0.0
+        return 100.0 * self.i / self.total
+
+    @property
+    def elapsed(self):
+        return time.monotonic() - self._t0
+
+    @property
+    def throughput(self):
+        return self.i / max(self.elapsed, 0.1)
+
+    @property
+    def eta(self):
+        # Seconds remaining, or None if it can't be estimated.
+        if not self.total or self.i == 0:
+            return None
+        rate = self.throughput
+        return (self.total - self.i) / rate if rate > 0 else None
+
+    @property
+    def elapsed_mmss(self):
+        return _mmss(self.elapsed)
+
+    @property
+    def eta_mmss(self):
+        return _mmss(self.eta)
+
+
+def throttled_progress(on_update, *, min_interval=0.5, every=100):
+    """Return an update(done, total=None) that throttles on_update.
+
+    Calls on_update when any of these hold: `every` calls have passed,
+    `min_interval` seconds have elapsed since the last call, the call
+    is terminal (done == total, or done + 1 == total for a 0-based
+    caller whose last index is len - 1).
+    """
+    last = time.monotonic()  # first call must not fire on the time check
+    count = 0
+    last_done = None
+    last_total = None
+
+    def update(done, total=None):
+        nonlocal last, count, last_done, last_total
+        count += 1
+        last_done, last_total = done, total
+        now = time.monotonic()
+        if (count % every == 0
+                or now - last >= min_interval
+                or done == total
+                or (total is not None and done + 1 == total)):
+            last = now
+            on_update(done, total)
+
+    def flush():
+        if last_done is not None:
+            on_update(last_done, last_total)
+
+    update.flush = flush
+    return update
+
+
+class _Periodic:
+    """Context-manager form: see periodic()."""
+
+    def __init__(self, format_fn, *, min_interval=0.5, every=100,
+                 stream=None):
+        self._format_fn = format_fn
+        self._stream = stream if stream is not None else sys.stdout
+        self._last_i = None
+        self._printed = False
+        self._update = throttled_progress(
+            self._print, min_interval=min_interval, every=every)
+
+    def _print(self, done, total=None):
+        self._stream.write("\r" + self._format_fn(done))
+        self._stream.flush()
+        self._printed = True
+
+    def __call__(self, i):
+        self._last_i = i
+        self._update(i)
+
+    update = __call__
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self._last_i is not None:
+                # Final line with the true (latest) state, then newline
+                # whether we finished or are unwinding on an exception.
+                self._stream.write("\r" + self._format_fn(self._last_i))
+                self._stream.write("\n")
+                self._stream.flush()
+                self._printed = True
+        finally:
+            return False  # do not suppress the exception, if any
+
+
+def periodic(format_fn, *, min_interval=0.5, every=100, stream=None):
+    """Context manager printing format_fn(i) throttled, '\\r' in-loop.
+
+    On exit (completion or exception) re-prints the final line and
+    ends it with '\\n'. Prints nothing if update() was never called.
+    """
+    return _Periodic(format_fn, min_interval=min_interval, every=every,
+                     stream=stream)
+
+
+def periodic_iter(iterable, format_fn, *, min_interval=0.5, every=100,
+                  stream=None):
+    """Yield (i, item) pairs, printing format_fn(i) throttled.
+
+    `i` is 1-based (the number completed), so the final line
+    reads [len/total], not [len-1/total]. Same final re-print
+    + '\\n' in a finally block as periodic(); exceptions
+    propagate; an empty iterable prints nothing.
+    """
+    stream = stream if stream is not None else sys.stdout
+    last_i = None
+    try:
+        with periodic(format_fn, min_interval=min_interval, every=every,
+                      stream=stream) as progress:
+            for i, item in enumerate(iterable, 1):
+                last_i = i
+                progress(i)
+                yield i, item
+    finally:
+        # periodic's __exit__ already did the final re-print + '\n'
+        # when the loop ran at least once; nothing extra to do here,
+        # and nothing at all for an empty iterable.
+        pass
+
+
+def progress(iterable, format_fn, *, min_interval=0.5, stream=None):
+    """Yield items, printing format_fn(Progress(...)) throttled.
+
+    format_fn takes exactly one argument, a Progress object: i is
+    the 1-based item number, total is len(iterable) (None if the
+    iterable has no length), and value is the current item. Derived
+    values are properties on the object (percent, elapsed,
+    throughput, eta, elapsed_mmss, eta_mmss), so no call site
+    recomputes them. The line is printed with '\r' while running,
+    at most once per min_interval seconds (the first print waits
+    min_interval after the loop starts); the finally block
+    re-prints the final line with the last item as value, followed
+    by '\n', on completion or on exception. An empty iterable
+    prints nothing at all. Exceptions propagate.
+    """
+    stream = stream if stream is not None else sys.stdout
+    try:
+        total = len(iterable)
+    except TypeError:
+        total = None
+    t0 = time.monotonic()
+    i = 0
+    last = None
+    try:
+        nextoutput = t0 + min_interval
+        for r in iterable:
+            i += 1
+            now = time.monotonic()
+            if now >= nextoutput:
+                stream.write("\r" + format_fn(Progress(i, total, r, t0)))
+                stream.flush()
+                nextoutput = now + min_interval
+            last = r
+            yield r
+    finally:
+        if i:
+            stream.write("\r" + format_fn(Progress(i, total, last, t0)))
+            stream.write("\n")
+            stream.flush()
 
 
 # ---------------------------------------------------------------- WAV output
@@ -1805,12 +2031,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             daemon=True)
         writer_thread.start()
     n_samples = 0  # samples where at least one stage ran
-    for i, (sha, need_t, need_c) in enumerate(pending, 1):
-        if i % 10 == 0 or i == len(pending):
-            print(f"\r[{i}/{len(pending)}] {kind} done={done} "
-                  f"skipped={skipped} "
-                  f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
-                  end="", flush=True)
+    for (sha, need_t, need_c) in progress(
+            pending,
+            lambda p: f"[{p.i}/{p.total}] {kind} done={done} "
+                      f"skipped={skipped} "
+                      f"{p.percent:.0f}% {p.throughput:.1f} samples/s "
+                      f"ETA {p.eta_mmss}"):
         if prefetch_q is not None:
             t_q = time.time()
             item = prefetch_q.get()
@@ -2793,7 +3019,16 @@ def _backfill(db, attribute, limit=0, force=False):
     done = skipped = 0
     extract_s = commit_s = 0.0
     t0 = time.time()
-    for i, sha in enumerate(pending, 1):
+    # Progress is printed by the progress() helper: a \r line at
+    # most every 0.5s plus the final count.  It prints before the
+    # sample is processed, so done and skipped lag the [i/total]
+    # shown by one during the loop; the final line is exact.
+    for sha in progress(pending,
+                        lambda p: f"[{p.i}/{p.total}] backfill "
+                                  f"done={done} skipped={skipped} "
+                                  f"{p.percent:.0f}% "
+                                  f"{p.throughput:.1f} samples/s "
+                                  f"ETA {p.eta_mmss}"):
         t_e = time.time()
         try:
             value = compute(db, sha, module_cache)
@@ -2814,16 +3049,6 @@ def _backfill(db, attribute, limit=0, force=False):
             _commit_with_retry(db)
             commit_s += time.time() - t_c
             done += 1
-        # Progress is printed inline, the way the AI pass does
-        # it: a \r line every 100 samples plus the final count.
-        # It prints after the sample is processed, so done and
-        # skipped are the true counts for the [i/total] shown.
-        if i % 100 == 0 or i == len(pending):
-            print(f"\r[{i}/{len(pending)}] backfill done={done} "
-                  f"skipped={skipped} "
-                  f"({i / max(time.time() - t0, 0.1):.1f} samples/s)",
-                  end="", flush=True)
-    print()  # terminate the \r progress line before the summary
     wall = time.time() - t0
     timing = {"wall_s": round(wall, 3),
               "extract_s": round(extract_s, 3),
@@ -3021,18 +3246,15 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         finally:
             _db_s += time.time() - _t
 
-    _last_tick = 0.0
-    _total = len(mod_files)
-    for _i, path in enumerate(mod_files, 1):
-        _now = time.time()
-        if _now - _last_tick >= 0.5 or _i == _total:
-            _last_tick = _now
-            _elapsed = max(_now - _t0, 0.1)
-            print(f"\r[{_i}/{_total}] {os.path.basename(path)[:40]:40s} "
-                  f"mods={stats['mods']} skipped={stats['mods_skipped']} "
-                  f"new_samples={stats['new_samples']} "
-                  f"{_i / _elapsed:.1f} mods/s",
-                  end="", flush=True)
+    _total = len(mod_files)  # used by the scan timing summary below
+    for path in progress(mod_files,
+                         lambda p: f"[{p.i}/{p.total}] "
+                                   f"{os.path.basename(p.value)[:40]:40s} "
+                                   f"mods={stats['mods']} "
+                                   f"skipped={stats['mods_skipped']} "
+                                   f"new_samples={stats['new_samples']} "
+                                   f"{p.throughput:.1f} mods/s "
+                                   f"ETA {p.eta_mmss}"):
         # Reuse the file_index memo when size+mtime are unchanged:
         # otherwise hash the file (and record it for next time).
         _t = time.time()
@@ -3151,7 +3373,6 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         _t = time.time()
         _commit_with_retry(db)
         _commit_s += time.time() - _t
-    print()  # terminate the \r progress line before the summary
     stats["unique_exact"] = db.execute(
         "SELECT COUNT(*) FROM samples").fetchone()[0]
     _raw_bytes = db.execute(
