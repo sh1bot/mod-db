@@ -32,11 +32,26 @@ Stage 1 (this file, no model downloads, no GPU):
              instruments (no PCM at all) have no sample to extract
              and are skipped.  If neither parser is available,
              .xm/.s3m/.it files are skipped with a note.
-  * NOT supported: OctaMED (.okt/.med), SoundTracker .stm, and
-             other legacy formats — trackmod does not read them,
-             and this file does not parse them.  They are not
-             collected by the walk at all, so if your collection
-             is heavy on those, they are the next gap to close.
+  * The other tracker formats libxmp supports, read through
+             libxmp only (trackmod cannot read them): .med/.okt
+             (MED / OctaMED), .stm (Scream Tracker 2), .mtm,
+             .669, .far, .ult, .ptm, .rtm, .dmf, .amf, .dbm,
+             .mdl, .psm, .ams, .dsm, .gdm, .imf, .umx.  On a
+             machine without libxmp they are collected and then
+             skipped with a note.  The header readers do not
+             apply to these formats, so the rate is the nominal
+             8287 Hz and the volume is 0 (see _libxmp_sample).
+  * Amiga/ST prefix form: "mod.song", "xm.song", "s3m.song",
+             "it.song" — and the same for every other format in
+             MODULE_EXTS ("med.song", "okt.song", ...).  The
+             format is the prefix, not the extension.  The walk
+             collects these the same as the extension form, and
+             a "mod." prefix goes through parse_mod first, so
+             its samples hash identically to a ".mod" copy of
+             the same file.
+  * NOT supported: formats libxmp does not recognise, and other
+             legacy formats — they are not collected by the walk
+             at all.
 
   * exact duplicates: SHA-256 of the raw sample bytes (MOD) or of
     the quantised PCM (XM/S3M/IT, see above)
@@ -164,7 +179,39 @@ FPRINT_BANDS = 16              # log-spaced spectral bands
 MAGICS_31 = {b"M.K.", b"M!K!", b"FLT4", b"4CHN", b"6CHN", b"8CHN",
              b"CD81", b"OKTA", b"8CHN", b"FLT8"}
 
-MODULE_EXTS = {".mod", ".xm", ".s3m", ".it"}
+# The tracker formats the walk collects.  .mod/.xm/.s3m/.it are
+# the core formats; the rest are read through libxmp only
+# (trackmod cannot read them), so on a machine without libxmp
+# they are collected and then skipped with a note.  The Amiga/ST
+# prefix form is derived from this set, so "med.song" works too.
+MODULE_EXTS = {
+    ".mod", ".xm", ".s3m", ".it",
+    # libxmp-only tracker formats:
+    ".med", ".okt", ".stm", ".mtm", ".669", ".far", ".ult",
+    ".ptm", ".rtm", ".dmf", ".amf", ".dbm", ".mdl", ".psm",
+    ".ams", ".dsm", ".gdm", ".imf", ".umx",
+}
+
+# Amiga/ST prefix form: "mod.name", "xm.name", "s3m.name", "it.name".
+# The format is the prefix, not the extension — a file named
+# "mod.song" is a MOD even though splitext gives ".song".
+# Derived from MODULE_EXTS so the two stay in step.
+_MODULE_PREFIXES = tuple(ext[1:] + "." for ext in sorted(MODULE_EXTS))
+
+
+def _is_module_name(name):
+    """True when `name` looks like a module file.
+
+    Either the extension is in MODULE_EXTS ("song.mod") or the
+    Amiga/ST prefix form ("mod.song", "xm.song", ...).  This is
+    only a name check — the parser still decides by contents, so
+    a non-module named "mod.readme" is collected and then skipped
+    with a note, the same as a "song.mod" that is not a MOD.
+    """
+    lower = name.lower()
+    if os.path.splitext(lower)[1] in MODULE_EXTS:
+        return True
+    return lower.startswith(_MODULE_PREFIXES)
 
 # ---------------------------------------------------------------- MOD parsing
 
@@ -735,14 +782,21 @@ def _parse_module(path):
 
     .mod goes through parse_mod (hand-rolled, exact, fast); a .mod
     that is not really a MOD falls through to the content-based
-    parsers.  .xm/.s3m/.it (and misnamed .mod) go through libxmp
-    when it is available, else trackmod.  Raises when no parser
-    can read the file, so the caller's skip logic still applies.
-    This is the single dispatch point: the scan and
-    _extract_sample_audio both use it.
+    parsers.  .xm/.s3m/.it and the other libxmp formats (and
+    misnamed .mod) go through libxmp when it is available, else
+    trackmod.  The Amiga/ST prefix form
+    ("mod.song") is treated the same as the extension form: a
+    "mod." prefix goes through parse_mod first, so its samples
+    hash the same way as a ".mod" copy of the same file, and
+    "xm."/"s3m."/"it." go straight to the content-based parsers,
+    like their extension forms.  Raises when no parser can read
+    the file, so the caller's skip logic still applies.  This is
+    the single dispatch point: the scan and _extract_sample_audio
+    both use it.
     """
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".mod":
+    name = os.path.basename(path).lower()
+    ext = os.path.splitext(name)[1]
+    if ext == ".mod" or name.startswith("mod."):
         try:
             return parse_mod(path)
         except Exception:
@@ -3168,7 +3222,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                     if e.is_dir(follow_symlinks=False):
                         subdirs.append(e.path)
                     elif (e.is_file(follow_symlinks=False)
-                            and os.path.splitext(e.name)[1].lower() in MODULE_EXTS):
+                            and _is_module_name(e.name)):
                         mods.append(e.path)
                 except OSError:
                     pass

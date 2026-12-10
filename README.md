@@ -12,7 +12,11 @@ speech transcription (Parakeet / Whisper) and instrument labelling
 - Parses tracker modules, not just .mod: **.mod** (ProTracker /
   SoundTracker, 31- and 15-sample, hand-rolled parser in the file),
   **.xm** (FastTracker II), **.s3m** (Scream Tracker 3) and **.it**
-  (Impulse Tracker) via the native `libxmp` C library (ctypes
+  (Impulse Tracker), plus the other tracker formats libxmp
+  supports — **.med/.okt** (MED / OctaMED), **.stm**, **.mtm**,
+  **.669**, **.far**, **.ult**, **.ptm**, **.rtm**, **.dmf**,
+  **.amf**, **.dbm**, **.mdl**, **.psm**, **.ams**, **.dsm**,
+  **.gdm**, **.imf**, **.umx** — via the native `libxmp` C library (ctypes
   wrapper in the file; `apt install libxmp4` / the system libxmp).
   libxmp is ~3.4x faster than the pure-Python `trackmod` parse on
   the 16-module test batch (14.4s → 4.3s; XM/S3M 20–100x, IT
@@ -24,10 +28,13 @@ speech transcription (Parakeet / Whisper) and instrument labelling
   only the left channel; those fall back to trackmod's read_sample
   for that one sample). Without either, .mod still works and the
   other formats are skipped with a note.
-  **Not supported:** OctaMED (.okt/.med), .stm and other legacy
-  formats — neither parser reads them, and they are not collected
-  by the walk. If your collection is heavy on those, they are the
-  next gap.
+  The libxmp-only formats above are read through libxmp only
+  (trackmod cannot read them), so on a machine without libxmp
+  they are collected and then skipped with a note. For them the
+  header readers do not apply, so the rate is the nominal
+  8,287 Hz and the volume is 0.
+  **Not supported:** formats libxmp does not recognise, and other
+  legacy formats — they are not collected by the walk.
 - Extracts each sample once, unlooped (one pass through the loop),
   as 16-bit WAV — at the sample's own rate (MOD ~8,287 Hz, XM/S3M/IT
   up to 44.1 kHz), stereo IT samples downmixed to mono.
