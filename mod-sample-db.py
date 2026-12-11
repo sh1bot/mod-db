@@ -132,6 +132,14 @@ Usage:
   # models loaded at once (~3 GB VRAM together): a sample
   # missing only one stage runs only that one:
   python3 mod-sample-db.py both --db mods.db [--limit 50]
+
+  # diagnose a sample Whisper misses: transcribe it at several
+  # playback rates (a MOD sample's stored rate is the nominal
+  # 8287 Hz, but speech meant to be played slower is really a
+  # much lower rate) and report the transcript and
+  # no_speech_prob at each.  Nothing is written to the DB:
+  python3 mod-sample-db.py rate-sweep --db mods.db --sha <sha256>
+  python3 mod-sample-db.py rate-sweep --db mods.db --mod <path> --slot 3
   # faster transcription: greedy decoding and no VAD
   # (--beam-size 1 --no-vad), available on transcribe, both,
   # and the scan's --transcribe; see _transcribe_float16k for
@@ -3491,6 +3499,137 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
     return stats, groups
 
 
+
+def main_rate_sweep(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py rate-sweep",
+        description="Diagnose a sample Whisper misses: transcribe it at "
+                    "several playback rates and report the transcript and "
+                    "no_speech_prob at each.  A MOD sample's stored rate "
+                    "is the nominal 8287 Hz, but speech meant to be played "
+                    "slower is really a much lower rate; resampling from "
+                    "the stored rate then plays it too fast and too high, "
+                    "and Whisper (or its VAD) misses it.  Trying lower "
+                    "rates finds the rate at which the speech becomes "
+                    "recognisable.  Nothing is written to the DB.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--sha",
+                    help="SHA-256 of the sample (a unique prefix is enough)")
+    ap.add_argument("--mod",
+                    help="substring of song name or MOD path (with --slot)")
+    ap.add_argument("--slot", type=int,
+                    help="sample slot within --mod")
+    ap.add_argument("--factors", default="1,0.5,0.25,0.125,2",
+                    help="rate factors to try, comma-separated, relative "
+                         "to the stored rate (default 1,0.5,0.25,0.125,2)")
+    ap.add_argument("--beam-size", type=int, default=5,
+                    help="Whisper decoder beam width (1 = greedy, much "
+                         "faster, slightly less accurate)")
+    ap.add_argument("--no-vad", action="store_true",
+                    help="skip Silero VAD: one call over the whole clip "
+                         "(faster; more hallucination on non-speech)")
+    ap.add_argument("--json", action="store_true",
+                    help="machine-readable JSON output")
+    args = ap.parse_args(argv)
+    if bool(args.sha) == bool(args.mod):
+        ap.error("give exactly one of --sha or --mod (with --slot)")
+    if args.mod and args.slot is None:
+        ap.error("--mod needs --slot")
+    try:
+        factors = [float(f) for f in args.factors.split(",")]
+    except ValueError:
+        ap.error("--factors must be comma-separated numbers")
+    if not factors or any(f <= 0 for f in factors):
+        ap.error("--factors must be positive numbers")
+    db = connect_db(args.db)
+    # Resolve the sample SHA.
+    if args.sha:
+        rows = db.execute(
+            "SELECT sha256 FROM samples WHERE sha256 LIKE ?",
+            (args.sha + "%",)).fetchall()
+        if not rows:
+            print(f"no sample with SHA prefix {args.sha!r}", file=sys.stderr)
+            return 1
+        if len(rows) > 1:
+            print(f"SHA prefix {args.sha!r} matches {len(rows)} samples; "
+                  "give more of it", file=sys.stderr)
+            return 1
+        sha = rows[0][0]
+    else:
+        mods = db.execute(
+            "SELECT mod_sha, path, song_name FROM mods "
+            "WHERE path LIKE '%' || ? || '%' "
+            "OR song_name LIKE '%' || ? || '%'",
+            (args.mod, args.mod)).fetchall()
+        if not mods:
+            print(f"no mod matching {args.mod!r}", file=sys.stderr)
+            return 1
+        if len(mods) > 1:
+            print(f"--mod {args.mod!r} matches {len(mods)} mods; "
+                  "narrow it down", file=sys.stderr)
+            return 1
+        occ = db.execute(
+            "SELECT sample_sha FROM occurrences "
+            "WHERE mod_sha=? AND slot=?",
+            (mods[0][0], args.slot)).fetchone()
+        if not occ:
+            print(f"no sample in slot {args.slot} of {mods[0][1]}",
+                  file=sys.stderr)
+            return 1
+        sha = occ[0]
+    occ = db.execute(
+        "SELECT sample_name FROM occurrences WHERE sample_sha=? "
+        "ORDER BY id LIMIT 1", (sha,)).fetchone()
+    name = occ[0] if occ else ""
+    got = _extract_sample_audio(db, sha)
+    if got is None:
+        print(f"audio unavailable for {sha[:16]} (source module moved?)",
+              file=sys.stderr)
+        return 1
+    audio, rate = got
+    results = []
+    for f in factors:
+        # A factor below 1 treats the data as a lower rate than
+        # stored, so it plays slower and lower; above 1 is faster
+        # and higher.  transcribe_audio resamples from that
+        # effective rate to 16 kHz.
+        res = transcribe_audio(audio, rate * f,
+                               beam_size=args.beam_size,
+                               vad_filter=not args.no_vad)
+        if res is None:
+            print("faster-whisper is not installed", file=sys.stderr)
+            return 1
+        results.append({"factor": f, "rate": rate * f,
+                        "text": res["text"],
+                        "no_speech_prob": res["no_speech_prob"],
+                        "confidence": res["confidence"],
+                        "language": res["language"]})
+    db.close()
+    # Lowest no_speech_prob wins; None (unknown) counts as worst.
+    best = min(results,
+               key=lambda r: (r["no_speech_prob"] is None,
+                              r["no_speech_prob"]
+                              if r["no_speech_prob"] is not None else 1.0))
+    if args.json:
+        print(json.dumps({
+            "sha256": sha, "sample_name": name, "stored_rate": rate,
+            "n_samples": len(audio), "results": results,
+            "best_factor": best["factor"]}, indent=2))
+        return 0
+    print(f"sample {name!r} sha256={sha[:16]} stored_rate={rate} Hz "
+          f"n_samples={len(audio)}")
+    for r in results:
+        nsp = ("--" if r["no_speech_prob"] is None
+               else f"{r['no_speech_prob']:.2f}")
+        text = r["text"] if r["text"] else "(no text)"
+        mark = " <-- best" if r is best else ""
+        print(f"  factor {r['factor']:<6} rate {r['rate']:<7.0f} Hz  "
+              f"no_speech_prob {nsp:<5} {text}{mark}")
+    print(f"best: factor {best['factor']} ({best['rate']:.0f} Hz), "
+          f"no_speech_prob {best['no_speech_prob']}")
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "search":
@@ -3501,6 +3640,8 @@ def main(argv=None):
         return main_names(argv[1:])
     if argv and argv[0] == "backfill":
         return main_backfill(argv[1:])
+    if argv and argv[0] == "rate-sweep":
+        return main_rate_sweep(argv[1:])
     if argv and argv[0] in ("transcribe", "classify", "both"):
         return main_ai(argv[1:], argv[0])
     ap = argparse.ArgumentParser(description=__doc__)

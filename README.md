@@ -489,6 +489,26 @@ you want the speed. Verified with a stub that records the
 kwargs: `--beam-size 1 --no-vad` reaches the model as
 `beam_size=1, vad_filter=False`, and the defaults as 5/True.
 
+**Diagnosing a missed sample (`rate-sweep`):** a MOD sample's
+stored rate is the nominal 8287 Hz, but speech meant to be played
+slower is really a much lower rate; resampling from the stored
+rate then plays it too fast and too high, and Whisper (or its
+VAD) misses it. `rate-sweep` transcribes one sample at several
+playback rates and reports the transcript and `no_speech_prob`
+at each, so you can see which rate the speech becomes
+recognisable at. Nothing is written to the DB:
+
+```
+python3 mod-sample-db.py rate-sweep --db mods.db --sha <sha256>
+python3 mod-sample-db.py rate-sweep --db mods.db --mod <path> --slot 3
+python3 mod-sample-db.py rate-sweep --db mods.db --sha <sha256> --factors 1,0.5,0.25 --beam-size 1 --no-vad
+```
+
+Default factors are `1,0.5,0.25,0.125,2` (relative to the stored
+rate); a factor below 1 plays the sample slower and lower, above
+1 faster and higher. The best factor is the one with the lowest
+`no_speech_prob`.
+
 **Running it in parallel with the scan:** yes — that is what it
 is for. Run the scan in one terminal and the transcribe/classify
 pass in another, in `--limit` batches (e.g. 50 at a time), and
