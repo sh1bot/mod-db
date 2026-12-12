@@ -785,6 +785,33 @@ def parse_libxmp(path):
     return song_name.strip(), samples
 
 
+def _libmagic_desc(path):
+    """libmagic's one-line description of `path` (the `file`
+    command), or None if it cannot be run.  A second opinion for
+    files no parser could read: when it says the file is text,
+    the file is a readme or note that was collected by name (e.g.
+    a `mod.` prefix) and is not a module worth revisiting.  It is
+    only a second opinion — libmagic misidentifies tracker formats
+    (it has no entry for several libxmp-only ones), so the parsers
+    decide and this only comments.
+    """
+    import subprocess
+    try:
+        r = subprocess.run(["file", "--brief", path],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    desc = r.stdout.strip()
+    # `file` reports a missing/unreadable file on stdout with a
+    # zero exit code, so filter that out rather than reporting it
+    # as the file's type.
+    if not desc or desc.startswith("cannot open"):
+        return None
+    return desc
+
+
 def _parse_module(path):
     """(song_name, [sample, ...]) for a module, by extension and contents.
 
@@ -3321,8 +3348,18 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                                    f"ETA {p.eta_mmss}"):
         # Reuse the file_index memo when size+mtime are unchanged:
         # otherwise hash the file (and record it for next time).
+        # The memo write is committed at once, in its own short
+        # transaction: the scan must never hold the write lock
+        # across modules, or a concurrent AI pass's writer starves
+        # (its ~2 min of commit retries run out and the pass dies).
+        # Likewise the per-module work below is split in two: all
+        # the slow CPU/IO work (parse, fingerprints, WAVs, inline
+        # models) happens first with no transaction open, and the
+        # transaction then holds only the INSERTs plus the commit,
+        # so the lock is held for milliseconds, not minutes.
         _t = time.time()
         _t_read = 0.0
+        _t_memo_commit = 0.0
         _st = None
         try:
             _st = os.stat(path)
@@ -3337,15 +3374,19 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             _tr = time.time()
             with open(path, "rb") as f:
                 mod_sha = hashlib.sha256(f.read()).hexdigest()
+            _t_read = time.time() - _tr
+            _read_s += _t_read
             if _st is not None:
                 db.execute(
                     "INSERT OR REPLACE INTO file_index VALUES (?,?,?,?)",
                     (path, mod_sha, _st.st_size, _st.st_mtime))
-            _t_read = time.time() - _tr
-            _read_s += _t_read
+                _tc = time.time()
+                _commit_with_retry(db)
+                _t_memo_commit = time.time() - _tc
+                _commit_s += _t_memo_commit
         _in_db = db.execute("SELECT 1 FROM mods WHERE mod_sha=?",
                             (mod_sha,)).fetchone()
-        _lookup_s += time.time() - _t - _t_read
+        _lookup_s += time.time() - _t - _t_read - _t_memo_commit
         if _in_db:
             stats["mods_skipped"] += 1
             continue
@@ -3353,12 +3394,25 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         try:
             song_name, samples = _parse_module(path)
         except Exception as e:  # noqa: BLE001 - report and move on
-            print(f"  skip {path}: {e}", file=sys.stderr)
+            _desc = _libmagic_desc(path)
+            _extra = f" [file: {_desc}]" if _desc else ""
+            print(f"  skip {path}: {e}{_extra}", file=sys.stderr)
             continue
         _parse_s += time.time() - _t
-        _db_execute("INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
-                    (mod_sha, path, song_name))
-        stats["mods"] += 1
+        # Compute phase: no transaction open.  Collect the rows to
+        # insert (new samples, occurrences, inline transcripts and
+        # labels) instead of writing them as we go, so the slow
+        # work — unlooping, both fingerprints, WAV writes, model
+        # calls — does not hold the write lock.  seen_shas covers
+        # a SHA repeated within this module: the DB check below
+        # cannot see a row only collected so far, so without it
+        # the same new sample would be fingerprinted twice and
+        # inserted twice.
+        sample_rows = []
+        occ_rows = []
+        transcript_rows = []
+        label_rows = []
+        seen_shas = set()
         for slot, s in enumerate(samples):
             stats["slots"] += 1
             if s["length"] == 0 or len(s["data"]) == 0:
@@ -3366,74 +3420,92 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 continue
             raw = s.get("hash_bytes") or s["data"].astype(np.int8).tobytes()
             sha = hashlib.sha256(raw).hexdigest()
-            if not _db_execute("SELECT 1 FROM samples WHERE sha256=?",
-                               (sha,)).fetchone():
-                audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
-                rate = int(s.get("rate") or NOMINAL_RATE)
+            occ_rows.append((sha, mod_sha, slot, s["name"], s["volume"]))
+            if sha in seen_shas:
+                continue
+            if _db_execute("SELECT 1 FROM samples WHERE sha256=?",
+                           (sha,)).fetchone():
+                continue
+            seen_shas.add(sha)
+            audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
+            rate = int(s.get("rate") or NOMINAL_RATE)
+            _t = time.time()
+            fp = fingerprint(audio, src_rate=rate)
+            _fp_s += time.time() - _t
+            _t = time.time()
+            wfp = waveform_fingerprint(audio, src_rate=rate)
+            _wfp_s += time.time() - _t
+            if write_audio:
+                wav_path = os.path.join(out_dir, f"{sha[:16]}.wav")
                 _t = time.time()
-                fp = fingerprint(audio, src_rate=rate)
-                _fp_s += time.time() - _t
-                _t = time.time()
-                wfp = waveform_fingerprint(audio, src_rate=rate)
-                _wfp_s += time.time() - _t
-                if write_audio:
-                    wav_path = os.path.join(out_dir, f"{sha[:16]}.wav")
-                    _t = time.time()
-                    write_wav(wav_path, audio, rate=rate)
-                    _wav_s += time.time() - _t
-                else:
-                    wav_path = None
-                _db_execute(
-                    "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?)",
-                    (sha, fp.tobytes(), wfp.tobytes(), len(raw), len(audio),
-                     s["loop_start"], s["loop_len"], wav_path, rate))
-                stats["new_samples"] += 1
-                stats["wav_bytes"] += (len(audio) * 2 + 44) if write_audio else 0
-                if do_transcribe or do_classify:
-                    # In-memory: the audio is already here, so the
-                    # models take the array directly — no temp WAV
-                    # is written and read back per sample.  Only
-                    # the model calls are guarded: a DB error must
-                    # still abort the scan.
-                    if do_transcribe:
-                        try:
-                            _t = time.time()
-                            r = transcribe_audio(audio, rate,
-                                                 beam_size=beam_size,
-                                                 vad_filter=vad_filter)
-                            _model_s += time.time() - _t
-                        except Exception as e:  # noqa: BLE001
-                            print(f"  transcribe failed for {sha[:16]}: "
-                                  f"{e}", file=sys.stderr)
-                            r = None
-                        if r:
-                            _db_execute(
-                                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
-                                (sha, r["model"], r["language"], r["text"],
-                                 r["confidence"], r["no_speech_prob"]))
-                    if do_classify:
-                        try:
-                            _t = time.time()
-                            labels = classify_audio(
-                                audio, rate, backend=classify_backend)
-                            _model_s += time.time() - _t
-                        except Exception as e:  # noqa: BLE001
-                            # one bad sample must not abort the scan
-                            print(f"  classify failed for {sha[:16]}: "
-                                  f"{e}", file=sys.stderr)
-                            labels = None
-                        if labels:
-                            label_model = (
-                                CLAP_MODEL_NAME
-                                if classify_backend == "clap"
-                                else PANNS_MODEL_NAME)
-                            for label, score in labels:
-                                _db_execute(
-                                    "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)",
-                                    (sha, label_model, label, score))
+                write_wav(wav_path, audio, rate=rate)
+                _wav_s += time.time() - _t
+            else:
+                wav_path = None
+            sample_rows.append(
+                (sha, fp.tobytes(), wfp.tobytes(), len(raw), len(audio),
+                 s["loop_start"], s["loop_len"], wav_path, rate))
+            stats["new_samples"] += 1
+            stats["wav_bytes"] += (len(audio) * 2 + 44) if write_audio else 0
+            if do_transcribe or do_classify:
+                # In-memory: the audio is already here, so the
+                # models take the array directly — no temp WAV
+                # is written and read back per sample.  Only
+                # the model calls are guarded: a DB error must
+                # still abort the scan.
+                if do_transcribe:
+                    try:
+                        _t = time.time()
+                        r = transcribe_audio(audio, rate,
+                                             beam_size=beam_size,
+                                             vad_filter=vad_filter)
+                        _model_s += time.time() - _t
+                    except Exception as e:  # noqa: BLE001
+                        print(f"  transcribe failed for {sha[:16]}: "
+                              f"{e}", file=sys.stderr)
+                        r = None
+                    if r:
+                        transcript_rows.append(
+                            (sha, r["model"], r["language"], r["text"],
+                             r["confidence"], r["no_speech_prob"]))
+                if do_classify:
+                    try:
+                        _t = time.time()
+                        labels = classify_audio(
+                            audio, rate, backend=classify_backend)
+                        _model_s += time.time() - _t
+                    except Exception as e:  # noqa: BLE001
+                        # one bad sample must not abort the scan
+                        print(f"  classify failed for {sha[:16]}: "
+                              f"{e}", file=sys.stderr)
+                        labels = None
+                    if labels:
+                        label_model = (
+                            CLAP_MODEL_NAME
+                            if classify_backend == "clap"
+                            else PANNS_MODEL_NAME)
+                        for label, score in labels:
+                            label_rows.append(
+                                (sha, label_model, label, score))
+        # Insert phase: one short transaction holding only the
+        # INSERTs, so the write lock is held for milliseconds.
+        _db_execute("INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
+                    (mod_sha, path, song_name))
+        stats["mods"] += 1
+        for row in sample_rows:
+            _db_execute(
+                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?)", row)
+        for row in occ_rows:
             _db_execute(
                 "INSERT OR IGNORE INTO occurrences VALUES (NULL,?,?,?,?,?)",
-                (sha, mod_sha, slot, s["name"], s["volume"]))
+                row)
+        for row in transcript_rows:
+            _db_execute(
+                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+                row)
+        for row in label_rows:
+            _db_execute(
+                "INSERT OR REPLACE INTO labels VALUES (?,?,?,?)", row)
         _t = time.time()
         _commit_with_retry(db)
         _commit_s += time.time() - _t

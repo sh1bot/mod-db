@@ -237,6 +237,14 @@ pairs right at the 0.92 threshold — which is the trade for not
 hitting the O(n^2) / OOM wall the photo scanner hit in December
 2026, when its grouping pass died silently after loading ~27,800
 sidecars at once. Skipped/broken MODs are reported on stderr.
+When no parser can read a file, the skip line also gives
+libmagic's (`file`) one-line verdict on it, e.g. `[file: ASCII
+text]` — a file libmagic names as text (or another specific
+non-module type) is a readme or note collected by name and not a
+module worth revisiting, while one it calls a module format or
+just `data` is ambiguous and worth a closer look. libmagic is
+only a second opinion: the parsers decide, and it has no entry
+for several libxmp-only formats.
 
 One SQLite file (`--db`) plus one WAV per unique sample in `--out`,
 named `<sha256[:16]>.wav`. That split is deliberate:
@@ -518,8 +526,11 @@ The DB is in WAL mode with a 60-second lock timeout, and commits
 retry on a locked database, so the two writers take turns
 instead of crashing each other; verified with a scan and a stub
 transcribe pass running at the same time on the same DB (36
-modules, 575 samples, 20 transcripts, no lock errors). The
-scan is CPU-bound (fingerprinting) and the AI is GPU-bound, so
+modules, 575 samples, 20 transcripts, no lock errors). The scan
+keeps its lock holds short on purpose — the file_index memo is
+committed at once, and all fingerprint/WAV/model work for a module
+happens before the transaction that inserts it opens, so the lock
+is held only for the inserts. The scan is CPU-bound (fingerprinting) and the AI is GPU-bound, so
 they mostly use different hardware — expect the scan to slow
 somewhat from the shared CPU/disk, not to stall.
 
