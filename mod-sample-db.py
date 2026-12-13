@@ -2655,10 +2655,13 @@ def main_search(argv):
 def _group_lsh(db, shas, mat, near_threshold=0.92):
     """LSH grouping for large n: see group_samples docstring.
 
-    48 random hyperplanes (fixed seed, so regroup is reproducible),
-    6 bands of 8 bits.  Only samples sharing a band hash are compared,
+    192 random hyperplanes (fixed seed, so regroup is reproducible),
+    16 bands of 12 bits.  Only samples sharing a band hash are compared,
     in per-bucket BLAS products, and matches are merged with
-    union-find.  Zero-norm rows (silent/constant samples) are skipped
+    union-find.  A bucket whose members are already all in one group
+    from an earlier band is skipped: a near-identical cluster lands
+    in the same bucket in every band, and re-checking it is pure
+    waste.  Zero-norm rows (silent/constant samples) are skipped
     up front: they never group, and without the skip they would all
     share the all-zero hash and land in one giant bucket.
     """
@@ -2669,8 +2672,8 @@ def _group_lsh(db, shas, mat, near_threshold=0.92):
     norms = np.linalg.norm(mat, axis=1)
     live = np.flatnonzero(norms > 0)
     rng = np.random.default_rng(20261206)
-    planes = rng.standard_normal((48, 512)).astype(np.float32)
-    signs = (mat[live] @ planes.T) > 0  # (n_live, 48) bool
+    planes = rng.standard_normal((192, 512)).astype(np.float32)
+    signs = (mat[live] @ planes.T) > 0  # (n_live, 192) bool
     parent = list(range(n))
 
     def find(x):
@@ -2685,15 +2688,21 @@ def _group_lsh(db, shas, mat, near_threshold=0.92):
             parent[rb] = ra
 
     pairs_checked = 0
-    for band in range(6):
-        bits = signs[:, band * 8:(band + 1) * 8]
-        # pack 8 bits into a uint8 bucket key
-        keys = np.packbits(bits, axis=1).ravel()
+    for band in range(16):
+        bits = signs[:, band * 12:(band + 1) * 12]
+        # pack 12 bits into a bucket key (packbits pads to 2 bytes)
+        packed = np.packbits(bits, axis=1)
+        keys = (packed[:, 0].astype(np.int64) << 8) | packed[:, 1].astype(np.int64)
         buckets = defaultdict(list)
         for pos, k in enumerate(keys):
             buckets[int(k)].append(live[pos])
         for members in buckets.values():
             if len(members) < 2:
+                continue
+            # Skip a bucket whose members are already all in one group:
+            # a near-identical cluster lands in the same bucket in every
+            # band, and re-checking it in each band is pure waste.
+            if len({find(m) for m in members}) == 1:
                 continue
             idx = np.array(members, dtype=int)
             # A huge bucket (e.g. many near-identical stock samples)
@@ -2706,7 +2715,7 @@ def _group_lsh(db, shas, mat, near_threshold=0.92):
                 for a, b in zip(ii.tolist(), jj.tolist()):
                     if chunk[a] < idx[b]:
                         union(int(chunk[a]), int(idx[b]))
-        print(f"\rGrouping (LSH): band {band + 1}/6, "
+        print(f"\rGrouping (LSH): band {band + 1}/16, "
               f"{len(buckets)} buckets, {pairs_checked} pairs checked "
               f"({time.time() - t0:.1f}s)", end="", flush=True)
     print()
@@ -2745,16 +2754,24 @@ def group_samples(db, near_threshold=0.92):
     in December 2026, when its grouping pass died silently after
     loading ~27,800 sidecars at once.  Above 3,000 samples this
     function therefore switches to locality-sensitive hashing
-    (LSH): 48 random hyperplanes in 6 bands of 8 bits, so only
+    (LSH): 192 random hyperplanes in 16 bands of 12 bits, so only
     samples sharing a band hash are ever compared, in small
     per-bucket BLAS products.  A true pair at cosine 0.92 agrees
-    on a random hyperplane with probability ~0.93, so it shares
-    a whole 8-bit band with probability ~0.55 and at least one
-    of 6 bands with probability ~0.99; an unrelated pair shares
-    a band with probability ~0.004.  Measured on 20,000 synthetic
-    vectors with 50 planted duplicates: 49/50 found, 0 false
-    groups, in ~6s where the exact form would need 200M pairs.
-    The LSH path is approximate by design — a ~1% miss rate on
+    on a random hyperplane with probability 0.872, so it shares
+    a whole 12-bit band with probability ~0.19 and at least one
+    of 16 bands with probability ~0.97; an unrelated pair shares
+    a given band with probability 1/4096 and at least one of 16
+    bands with probability ~0.004.  Measured on 100,000 synthetic
+    vectors with 180 planted duplicates: recall 0.983 at cosine
+    0.92, 1.000 at 0.95 and 0.98, 37M pairs where the exact form
+    would need 5B.  (The earlier 6-band/8-bit shape claimed ~0.99
+    recall, but that rested on a 0.93 hyperplane-agreement figure;
+    the correct value is 0.872, which gives ~0.91 recall at the
+    threshold — confirmed by the same simulation — and at 1.3M
+    samples its 256 buckets per band hold ~5,000 samples each, so
+    it checks ~47B pairs, about 9 hours.  The 16-band/12-bit shape
+    cuts that to ~13B pairs, about 2 hours, with better recall.)
+    The LSH path is approximate by design — a ~2% miss rate on
     pairs right at the threshold — and it uses union-find
     (connected components) rather than the greedy seed order,
     so group ids can differ from the exact path on the same data.

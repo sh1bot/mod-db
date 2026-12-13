@@ -226,17 +226,24 @@ Grouping is vectorised (one BLAS product per 256-seed block, not
 a Python double loop): 5,000 samples group in 13.5s on this box,
 with the same 4 true pairs on the real 20-MOD batch. That exact
 form is still O(n^2), so above 3,000 samples grouping switches
-to locality-sensitive hashing instead: 48 random hyperplanes in
-6 bands of 8 bits, comparing only samples that share a band hash,
-in small per-bucket products. Measured on 20,000 synthetic vectors
-with 50 planted duplicates: 49/50 found, 0 false groups, in ~6s
-(where the exact form would need 200M pairs), and forcing the LSH
-path on the real 20-MOD batch finds exactly the same 4 pairs.
-The LSH path is approximate by design — about a 1% miss rate on
-pairs right at the 0.92 threshold — which is the trade for not
-hitting the O(n^2) / OOM wall the photo scanner hit in December
-2026, when its grouping pass died silently after loading ~27,800
-sidecars at once. Skipped/broken MODs are reported on stderr.
+to locality-sensitive hashing instead: 192 random hyperplanes in
+16 bands of 12 bits, comparing only samples that share a band hash,
+in small per-bucket products, skipping a bucket whose members are
+already all in one group from an earlier band. Measured on 100,000
+synthetic vectors with 180 planted duplicates: recall 0.983 at
+cosine 0.92, 1.000 at 0.95 and 0.98, 37M pairs where the exact form
+would need 5B, and forcing the LSH path on the real 20-MOD batch
+finds exactly the same 4 pairs as the exact form. The LSH path is
+approximate by design — about a 2%
+miss rate on pairs right at the 0.92 threshold — which is the trade
+for not hitting the O(n^2) / OOM wall the photo scanner hit in
+December 2026, when its grouping pass died silently after loading
+~27,800 sidecars at once. (The earlier 6-band/8-bit shape claimed
+~0.99 recall, but that rested on a 0.93 hyperplane-agreement figure;
+the correct value is 0.872, giving ~0.91 recall at the threshold,
+and at 1.3M samples its 256 buckets per band hold ~5,000 samples
+each, so it checks ~47B pairs, about 9 hours; the 16-band/12-bit
+shape cuts that to ~13B pairs, about 2 hours, with better recall.) Skipped/broken MODs are reported on stderr.
 When no parser can read a file, the skip line also gives
 libmagic's (`file`) one-line verdict on it, e.g. `[file: ASCII
 text]` — a file libmagic names as text (or another specific
