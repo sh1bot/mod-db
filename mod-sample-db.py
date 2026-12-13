@@ -1355,18 +1355,28 @@ def _get_whisper(model_name="large-v3-turbo"):
 
 
 def _segments_to_result(segments, info, model_name):
-    """faster-whisper segments + info -> the stored result dict."""
+    """faster-whisper segments + info -> the stored result dict.
+
+    no_speech_prob is per segment (TranscriptionInfo has no such
+    field); store the minimum, so a sample with any confident-speech
+    segment reads as speech, and 1.0 when there are no segments at
+    all (no speech found).  Confidence is NULL with no segments,
+    rather than exp(0) = 1.0 claiming maximum confidence for an
+    empty transcript.
+    """
     text, logprob = [], 0.0
     n = 0
+    no_speech = 1.0
     for seg in segments:
         text.append(seg.text.strip())
         logprob += seg.avg_logprob
+        no_speech = min(no_speech, seg.no_speech_prob)
         n += 1
     return {"model": f"faster-whisper/{model_name}",
             "language": info.language,
             "text": " ".join(text),
-            "confidence": math.exp(logprob / max(n, 1)),
-            "no_speech_prob": info.no_speech_prob if hasattr(info, "no_speech_prob") else None}
+            "confidence": math.exp(logprob / n) if n else None,
+            "no_speech_prob": no_speech}
 
 
 def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
