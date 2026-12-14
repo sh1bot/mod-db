@@ -491,30 +491,41 @@ transcript-only): `both` did exactly the 294 pending samples,
 293 transcribe calls and 292 classify calls, ending with all
 299 samples having both stages.
 
-**Faster transcription (`--beam-size 1 --no-vad --temperature 0`):**
-available on `transcribe`, `both`, `rate-sweep`, and the scan's
-`--transcribe`. Beam 1 is greedy decoding — much less decoder work
-per token than the default beam 5, at a small accuracy cost.
-`--no-vad` skips Silero VAD, so each sample is one transcribe call
-over the whole clip instead of one per speech chunk — faster, but
-more hallucinated text on pure music or silence (the stored
-`no_speech_prob` is the filter for that at search time).
-`--temperature` controls faster-whisper's fallback ladder: omitted,
-decoding retries at 0.2, 0.4, … 1.0 whenever compression ratio or
-average logprob fail their thresholds, which on non-speech is most
-of the cost (failing decodes retry up to six times) and makes the
-stored transcript partly luck. `--temperature 0` is a single greedy
-pass with no retries — faster and deterministic, and especially
-relevant with `--no-vad`, where nothing trims non-speech before it
-reaches the ladder. Defaults are unchanged (beam 5, VAD on, ladder
-on); pass the flags when you want the speed. Verified with a stub
-that records the kwargs: the defaults reach the model as
-`beam_size=5, vad_filter=True` with no temperature argument, and
-`--temperature 0` as `temperature=0`. Also verified end-to-end with
-Whisper small on CPU: at a failing playback rate the ladder took
-13.9s against 5.1s for `--temperature 0`, with identical text and
-`no_speech_prob` — the retries bought nothing — and at the correct
-rate `--temperature 0` transcribed exactly.
+**Transcription defaults and speed knobs:** beam 5, VAD off,
+fallback ladder on, on `transcribe`, `both`, `rate-sweep`, and the
+scan's `--transcribe`. VAD is off by default because Silero strips
+slow/low speech — the common case for MOD speech samples played
+below nominal rate — deleting or fragmenting exactly what the
+index is for; each sample is one transcribe call over the whole
+clip instead of one per speech chunk. The cost is more
+hallucinated text on pure music or silence, filtered at search
+time by the stored `no_speech_prob`. `--vad` re-enables Silero
+(`--no-vad` is still accepted and means the default).
+`--beam-size 1` is greedy decoding — much less decoder work per
+token than beam 5, at a small accuracy cost. `--temperature`
+controls faster-whisper's fallback ladder: omitted, decoding
+retries at 0.2, 0.4, … 1.0 whenever compression ratio or average
+logprob fail their thresholds, which on non-speech is most of the
+cost (failing decodes retry up to six times) and makes the stored
+transcript partly luck. `--temperature 0` is a single greedy pass
+with no retries — faster and deterministic, and especially
+relevant with VAD off, where nothing trims non-speech before it
+reaches the ladder. Verified with a stub that records the kwargs:
+the defaults reach the model as `beam_size=5, vad_filter=False`
+with no temperature argument, `--vad` as `vad_filter=True`, and
+`--temperature 0` as `temperature=0`. Also verified end-to-end
+with Whisper small on CPU: at a failing playback rate the ladder
+took 13.9s against 5.1s for `--temperature 0`, with identical text
+and `no_speech_prob` — the retries bought nothing — and at the
+correct rate `--temperature 0` transcribed exactly.
+
+Every transcript row records its decoding configuration in
+`transcripts.vad` (0/1), `transcripts.temperature` (NULL = fallback
+ladder) and `transcripts.beam_size`, so rows from different
+configurations can be told apart and targeted later. Rows written
+before provenance existed have NULL in all three; the columns are
+added to an existing DB automatically on first open (guarded
+`ALTER TABLE`, no row rewrite).
 
 **Diagnosing a missed sample (`rate-sweep`):** a MOD sample's
 stored rate is the nominal 8287 Hz, but speech meant to be played

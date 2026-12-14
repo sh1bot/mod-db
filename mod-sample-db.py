@@ -140,12 +140,13 @@ Usage:
   # no_speech_prob at each.  Nothing is written to the DB:
   python3 mod-sample-db.py rate-sweep --db mods.db --sha <sha256>
   python3 mod-sample-db.py rate-sweep --db mods.db --mod <path> --slot 3
-  # faster transcription: greedy decoding and no VAD
-  # (--beam-size 1 --no-vad), available on transcribe, both,
-  # rate-sweep, and the scan's --transcribe; --temperature 0
-  # disables faster-whisper's fallback ladder (single greedy
-  # pass, no hotter retries on failed decodes).  See
-  # _transcribe_float16k for the accuracy trade-offs.
+  # transcription defaults: beam 5, VAD off (Silero strips
+  # slow/low speech; --vad re-enables it), fallback ladder on
+  # (--temperature 0 for a single greedy pass with no hotter
+  # retries on failed decodes).  --beam-size 1 is greedy
+  # decoding.  Available on transcribe, both, rate-sweep, and
+  # the scan's --transcribe; see _transcribe_float16k for the
+  # accuracy trade-offs.
 
 Storage is one SQLite file (the --db) plus one WAV per unique sample
 in --out, named <sha256[:16]>.wav.  The DB holds the relational part
@@ -1215,9 +1216,16 @@ CREATE TABLE IF NOT EXISTS occurrences(
   id INTEGER PRIMARY KEY AUTOINCREMENT, sample_sha TEXT, mod_sha TEXT,
   slot INT, sample_name TEXT, volume INT,
   UNIQUE(sample_sha, mod_sha, slot));
+-- transcripts.vad/temperature/beam_size record the decoding
+-- configuration that produced the row (provenance): vad 0/1,
+-- temperature NULL means the fallback ladder (argument omitted),
+-- beam_size the decoder width.  Rows written before provenance
+-- existed have NULL in all three, which identifies them as
+-- pre-provenance (e.g. VAD-on/ladder) for targeted re-runs.
 CREATE TABLE IF NOT EXISTS transcripts(
   sample_sha TEXT PRIMARY KEY, model TEXT, language TEXT, text TEXT,
-  confidence REAL, no_speech_prob REAL);
+  confidence REAL, no_speech_prob REAL,
+  vad INT, temperature REAL, beam_size INT);
 CREATE TABLE IF NOT EXISTS labels(
   sample_sha TEXT, model TEXT, label TEXT, score REAL,
   PRIMARY KEY(sample_sha, model, label));
@@ -1261,20 +1269,28 @@ def _migrate_schema(db):
 
     CREATE TABLE IF NOT EXISTS only creates missing tables; it
     does not add a column to a table that already exists.  So a
-    column added later (samples.rate, for the backfill) needs an
-    explicit ALTER TABLE here, guarded by PRAGMA table_info so
+    column added later (samples.rate, for the backfill;
+    transcripts.vad/temperature/beam_size, for provenance) needs
+    an explicit ALTER TABLE here, guarded by PRAGMA table_info so
     it is a no-op on a DB that already has it.  ALTER TABLE ADD
     COLUMN is a schema-only change in SQLite — it does not
     rewrite rows — so this is cheap even on a multi-million-row
     DB, and existing rows get NULL for the new column, which is
-    exactly what the backfill treats as "missing".  Runs on
-    every connect_db, so any old DB is migrated the first time
-    any subcommand opens it.
+    exactly what the backfill treats as "missing" and what marks
+    a transcript as pre-provenance.  Runs on every connect_db,
+    so any old DB is migrated the first time any subcommand
+    opens it.
     """
     cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
     if cols and "rate" not in cols:
         db.execute("ALTER TABLE samples ADD COLUMN rate INT")
         db.commit()
+    cols = [r[1] for r in db.execute("PRAGMA table_info(transcripts)")]
+    for col, decl in (("vad", "INT"), ("temperature", "REAL"),
+                      ("beam_size", "INT")):
+        if cols and col not in cols:
+            db.execute(f"ALTER TABLE transcripts ADD COLUMN {col} {decl}")
+            db.commit()
 
 
 def connect_db(path):
@@ -1356,7 +1372,8 @@ def _get_whisper(model_name="large-v3-turbo"):
     return _WHISPER_MODEL[1]
 
 
-def _segments_to_result(segments, info, model_name):
+def _segments_to_result(segments, info, model_name,
+                        beam_size=5, vad_filter=False, temperature=None):
     """faster-whisper segments + info -> the stored result dict.
 
     no_speech_prob is per segment (TranscriptionInfo has no such
@@ -1364,7 +1381,10 @@ def _segments_to_result(segments, info, model_name):
     segment reads as speech, and 1.0 when there are no segments at
     all (no speech found).  Confidence is NULL with no segments,
     rather than exp(0) = 1.0 claiming maximum confidence for an
-    empty transcript.
+    empty transcript.  beam_size/vad_filter/temperature are the
+    decoding configuration, carried in the dict so both insert
+    paths record provenance with the row (vad as 0/1, temperature
+    None = fallback ladder, stored NULL).
     """
     text, logprob = [], 0.0
     n = 0
@@ -1378,7 +1398,10 @@ def _segments_to_result(segments, info, model_name):
             "language": info.language,
             "text": " ".join(text),
             "confidence": math.exp(logprob / n) if n else None,
-            "no_speech_prob": no_speech}
+            "no_speech_prob": no_speech,
+            "vad": 1 if vad_filter else 0,
+            "temperature": temperature,
+            "beam_size": beam_size}
 
 
 def _validate_temperature(ap, temperature):
@@ -1389,7 +1412,7 @@ def _validate_temperature(ap, temperature):
 
 
 def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
-                         beam_size=5, vad_filter=True,
+                         beam_size=5, vad_filter=False,
                          temperature=None):
     """Run faster-whisper on a float32 [-1, 1] array at 16 kHz.
 
@@ -1401,11 +1424,16 @@ def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
     much less decoder work per token than the default beam 5,
     at a small accuracy cost — for a keyword-search index over
     short samples that trade is usually worth it.  vad_filter
-    runs Silero VAD on the CPU and transcribes each speech
-    chunk separately; False means one call over the whole clip,
-    which is faster but hallucinates more text on pure music or
-    silence (the stored no_speech_prob is the filter for that
-    at search time).  temperature=None (the default) omits the
+    is off by default: False means one call over the whole
+    clip.  True runs Silero VAD on the CPU and transcribes
+    each speech chunk separately, trimming non-speech before
+    decoding — but Silero also strips slow/low speech (the
+    common case for MOD speech samples played below nominal
+    rate), deleting or fragmenting exactly what the index is
+    for, so the default accepts more hallucinated text on
+    pure music or silence instead (the stored no_speech_prob
+    is the filter for that at search time).
+    temperature=None (the default) omits the
     argument, so faster-whisper's fallback ladder applies:
     decode at 0, then retry at 0.2, 0.4, ... 1.0 whenever
     compression ratio or average logprob fail their thresholds.
@@ -1425,11 +1453,12 @@ def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
     if temperature is not None:
         kwargs["temperature"] = temperature
     segments, info = model.transcribe(audio16k, **kwargs)
-    return _segments_to_result(segments, info, model_name)
+    return _segments_to_result(segments, info, model_name,
+                               beam_size, vad_filter, temperature)
 
 
 def transcribe_file(wav_path, model_name="large-v3-turbo",
-                    beam_size=5, vad_filter=True, temperature=None):
+                    beam_size=5, vad_filter=False, temperature=None):
     """faster-whisper transcription of one WAV file.
 
     Returns dict or None if unavailable.
@@ -1445,13 +1474,14 @@ def transcribe_file(wav_path, model_name="large-v3-turbo",
         if temperature is not None:
             kwargs["temperature"] = temperature
         segments, info = model.transcribe(wav_path, **kwargs)
-        return _segments_to_result(segments, info, model_name)
+        return _segments_to_result(segments, info, model_name,
+                                   beam_size, vad_filter, temperature)
     return _transcribe_float16k(audio, model_name, beam_size, vad_filter,
                                 temperature)
 
 
 def transcribe_audio(audio, rate, model_name="large-v3-turbo",
-                     beam_size=5, vad_filter=True, temperature=None):
+                     beam_size=5, vad_filter=False, temperature=None):
     """Transcribe in-memory audio (int8 scale) at its native rate.
 
     The in-memory path the AI pass and the scan use: no temp
@@ -1878,10 +1908,11 @@ def _write_result(conn, kind, sha, payload, label_model):
     """
     if kind == "transcribe":
         conn.execute(
-            "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?,?,?,?)",
             (sha, payload["model"], payload["language"],
              payload["text"], payload["confidence"],
-             payload["no_speech_prob"]))
+             payload["no_speech_prob"], payload["vad"],
+             payload["temperature"], payload["beam_size"]))
     else:
         conn.execute("DELETE FROM labels WHERE sample_sha=? AND model=?",
                      (sha, label_model))
@@ -1892,7 +1923,7 @@ def _write_result(conn, kind, sha, payload, label_model):
 
 
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
-             classify_backend="panns", beam_size=5, vad_filter=True,
+             classify_backend="panns", beam_size=5, vad_filter=False,
              temperature=None):
     """Run one AI stage — or both at once — over samples already
     in the DB.
@@ -1924,9 +1955,10 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     second stage costs no extra I/O and no second model load.
     A sample missing only one stage runs only that one.
     beam_size/vad_filter/temperature are the transcribe speed
-    knobs (see _transcribe_float16k): beam 1 is greedy, no-VAD
-    is one call over the whole clip, temperature 0 disables
-    the fallback ladder.
+    knobs (see _transcribe_float16k): beam 1 is greedy, VAD is
+    off by default (one call over the whole clip; --vad
+    re-enables Silero), temperature 0 disables the fallback
+    ladder.
 
     Pipelined: a producer thread extracts the next samples'
     audio (its own DB connection — SQLite connections are not
@@ -2432,21 +2464,24 @@ def main_ai(argv, kind):
                         help="decoder beam width: 1 is greedy decoding, "
                              "much faster than the default beam 5 at a "
                              "small accuracy cost")
-        ap.add_argument("--no-vad", action="store_true",
-                        help="skip Silero VAD: one transcribe call over "
-                             "the whole clip instead of one per speech "
-                             "chunk (faster; more hallucination on "
-                             "non-speech, filtered at search time by "
-                             "no_speech_prob)")
+        ap.add_argument("--vad", action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help="run Silero VAD before transcription; "
+                             "--no-vad (the default) is one call over "
+                             "the whole clip.  VAD trims non-speech "
+                             "but also strips slow/low speech, so it "
+                             "is off by default; hallucinated text on "
+                             "non-speech is filtered at search time "
+                             "by no_speech_prob")
         ap.add_argument("--temperature", type=float, default=None,
                         help="sampling temperature: omit for "
                              "faster-whisper's fallback ladder (retry "
                              "hotter when decoding fails quality "
                              "checks); 0 = single greedy pass, no "
                              "fallback retries (faster and "
-                             "deterministic, especially with --no-vad "
-                             "where non-speech otherwise climbs the "
-                             "ladder)")
+                             "deterministic, especially with VAD "
+                             "off, where non-speech otherwise climbs "
+                             "the ladder)")
     if kind == "classify":
         # The single-stage command keeps its historical --model
         # spelling for the backend; "both" uses --classify-model
@@ -2505,7 +2540,7 @@ def main_ai(argv, kind):
         model_name=args.model if need_whisper else "large-v3-turbo",
         classify_backend=classify_backend,
         beam_size=args.beam_size if need_whisper else 5,
-        vad_filter=not args.no_vad if need_whisper else True,
+        vad_filter=args.vad if need_whisper else False,
         temperature=args.temperature if need_whisper else None)
     db.close()
     print(json.dumps({"kind": kind, "done": done, "skipped": skipped,
@@ -3255,7 +3290,7 @@ def main_backfill(argv):
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
          near_threshold=0.92, write_audio=True, walk_workers=8,
          walk_cache=None, refresh_walk=False, classify_backend="panns",
-         beam_size=5, vad_filter=True, temperature=None,
+         beam_size=5, vad_filter=False, temperature=None,
          limit=0, no_group=False):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
@@ -3538,7 +3573,9 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                     if r:
                         transcript_rows.append(
                             (sha, r["model"], r["language"], r["text"],
-                             r["confidence"], r["no_speech_prob"]))
+                             r["confidence"], r["no_speech_prob"],
+                             r["vad"], r["temperature"],
+                             r["beam_size"]))
                 if do_classify:
                     try:
                         _t = time.time()
@@ -3572,7 +3609,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 row)
         for row in transcript_rows:
             _db_execute(
-                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?,?,?,?)",
                 row)
         for row in label_rows:
             _db_execute(
@@ -3668,9 +3705,12 @@ def main_rate_sweep(argv):
     ap.add_argument("--beam-size", type=int, default=5,
                     help="Whisper decoder beam width (1 = greedy, much "
                          "faster, slightly less accurate)")
-    ap.add_argument("--no-vad", action="store_true",
-                    help="skip Silero VAD: one call over the whole clip "
-                         "(faster; more hallucination on non-speech)")
+    ap.add_argument("--vad", action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help="run Silero VAD; --no-vad (the default) is "
+                         "one call over the whole clip.  VAD strips "
+                         "slow/low speech, so it is off by default; "
+                         "pass --vad to see its effect at each rate")
     ap.add_argument("--temperature", type=float, default=None,
                     help="sampling temperature: omit for "
                          "faster-whisper's fallback ladder (retry "
@@ -3745,7 +3785,7 @@ def main_rate_sweep(argv):
         # effective rate to 16 kHz.
         res = transcribe_audio(audio, rate * f,
                                beam_size=args.beam_size,
-                               vad_filter=not args.no_vad,
+                               vad_filter=args.vad,
                                temperature=args.temperature)
         if res is None:
             print("faster-whisper is not installed", file=sys.stderr)
@@ -3811,17 +3851,20 @@ def main(argv=None):
                     help="Whisper decoder beam width for --transcribe "
                          "(1 = greedy, much faster, slightly less "
                          "accurate)")
-    ap.add_argument("--no-vad", action="store_true",
-                    help="skip Silero VAD for --transcribe: one call "
-                         "over the whole clip (faster; more hallucination "
-                         "on non-speech)")
+    ap.add_argument("--vad", action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help="run Silero VAD for --transcribe; --no-vad "
+                         "(the default) is one call over the whole "
+                         "clip.  VAD trims non-speech but also "
+                         "strips slow/low speech, so it is off by "
+                         "default")
     ap.add_argument("--temperature", type=float, default=None,
                     help="sampling temperature for --transcribe: omit "
                          "for faster-whisper's fallback ladder (retry "
                          "hotter when decoding fails quality checks); "
                          "0 = single greedy pass, no fallback retries "
                          "(faster and deterministic, especially with "
-                         "--no-vad)")
+                         "VAD off)")
     ap.add_argument("--classify-model", default="panns",
                     choices=["panns", "clap"],
                     help="classify backend: PANNs CNN14 at 16 kHz "
@@ -3855,7 +3898,7 @@ def main(argv=None):
                          do_classify=args.classify,
                          classify_backend=args.classify_model,
                          beam_size=args.beam_size,
-                         vad_filter=not args.no_vad,
+                         vad_filter=args.vad,
                          temperature=args.temperature,
                          near_threshold=args.near_threshold,
                          write_audio=not args.no_wav,
