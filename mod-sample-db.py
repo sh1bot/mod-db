@@ -142,8 +142,10 @@ Usage:
   python3 mod-sample-db.py rate-sweep --db mods.db --mod <path> --slot 3
   # faster transcription: greedy decoding and no VAD
   # (--beam-size 1 --no-vad), available on transcribe, both,
-  # and the scan's --transcribe; see _transcribe_float16k for
-  # the accuracy trade-off.
+  # rate-sweep, and the scan's --transcribe; --temperature 0
+  # disables faster-whisper's fallback ladder (single greedy
+  # pass, no hotter retries on failed decodes).  See
+  # _transcribe_float16k for the accuracy trade-offs.
 
 Storage is one SQLite file (the --db) plus one WAV per unique sample
 in --out, named <sha256[:16]>.wav.  The DB holds the relational part
@@ -1379,8 +1381,16 @@ def _segments_to_result(segments, info, model_name):
             "no_speech_prob": no_speech}
 
 
+def _validate_temperature(ap, temperature):
+    """--temperature range check, shared by the subcommands."""
+    if temperature is not None and not 0.0 <= temperature <= 1.0:
+        ap.error("--temperature must be between 0 and 1")
+    return temperature
+
+
 def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
-                         beam_size=5, vad_filter=True):
+                         beam_size=5, vad_filter=True,
+                         temperature=None):
     """Run faster-whisper on a float32 [-1, 1] array at 16 kHz.
 
     Returns the result dict, or None when faster-whisper is not
@@ -1395,18 +1405,31 @@ def _transcribe_float16k(audio16k, model_name="large-v3-turbo",
     chunk separately; False means one call over the whole clip,
     which is faster but hallucinates more text on pure music or
     silence (the stored no_speech_prob is the filter for that
-    at search time).
+    at search time).  temperature=None (the default) omits the
+    argument, so faster-whisper's fallback ladder applies:
+    decode at 0, then retry at 0.2, 0.4, ... 1.0 whenever
+    compression ratio or average logprob fail their thresholds.
+    On non-speech that ladder is most of the cost — failing
+    decodes retry up to six times — and the stored transcript
+    is whichever sampled retry first passed, partly luck.
+    temperature=0 is a single greedy pass with no retries:
+    faster, deterministic, and the grid/consensus rescue (if
+    built) replaces hotter sampling.  Especially relevant
+    with vad_filter=False, where nothing trims non-speech
+    before it reaches the ladder.
     """
     model = _get_whisper(model_name)
     if model is None:
         return None
-    segments, info = model.transcribe(audio16k, beam_size=beam_size,
-                                      vad_filter=vad_filter)
+    kwargs = {"beam_size": beam_size, "vad_filter": vad_filter}
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    segments, info = model.transcribe(audio16k, **kwargs)
     return _segments_to_result(segments, info, model_name)
 
 
 def transcribe_file(wav_path, model_name="large-v3-turbo",
-                    beam_size=5, vad_filter=True):
+                    beam_size=5, vad_filter=True, temperature=None):
     """faster-whisper transcription of one WAV file.
 
     Returns dict or None if unavailable.
@@ -1418,14 +1441,17 @@ def transcribe_file(wav_path, model_name="large-v3-turbo",
         model = _get_whisper(model_name)
         if model is None:
             return None
-        segments, info = model.transcribe(wav_path, beam_size=beam_size,
-                                          vad_filter=vad_filter)
+        kwargs = {"beam_size": beam_size, "vad_filter": vad_filter}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        segments, info = model.transcribe(wav_path, **kwargs)
         return _segments_to_result(segments, info, model_name)
-    return _transcribe_float16k(audio, model_name, beam_size, vad_filter)
+    return _transcribe_float16k(audio, model_name, beam_size, vad_filter,
+                                temperature)
 
 
 def transcribe_audio(audio, rate, model_name="large-v3-turbo",
-                     beam_size=5, vad_filter=True):
+                     beam_size=5, vad_filter=True, temperature=None):
     """Transcribe in-memory audio (int8 scale) at its native rate.
 
     The in-memory path the AI pass and the scan use: no temp
@@ -1433,7 +1459,8 @@ def transcribe_audio(audio, rate, model_name="large-v3-turbo",
     the model after resampling to 16 kHz.
     """
     x = _resample(_to_unit_float(audio), rate, 16000)
-    return _transcribe_float16k(x, model_name, beam_size, vad_filter)
+    return _transcribe_float16k(x, model_name, beam_size, vad_filter,
+                                temperature)
 
 
 PANNS_MODEL_NAME = "panns/cnn14-16k"
@@ -1865,7 +1892,8 @@ def _write_result(conn, kind, sha, payload, label_model):
 
 
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
-             classify_backend="panns", beam_size=5, vad_filter=True):
+             classify_backend="panns", beam_size=5, vad_filter=True,
+             temperature=None):
     """Run one AI stage — or both at once — over samples already
     in the DB.
 
@@ -1895,9 +1923,10 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     CNN14 under 1 GB, ~3 GB total on a 24 GB card — so the
     second stage costs no extra I/O and no second model load.
     A sample missing only one stage runs only that one.
-    beam_size/vad_filter are the transcribe speed knobs
-    (see _transcribe_float16k): beam 1 is greedy, no-VAD is
-    one call over the whole clip.
+    beam_size/vad_filter/temperature are the transcribe speed
+    knobs (see _transcribe_float16k): beam 1 is greedy, no-VAD
+    is one call over the whole clip, temperature 0 disables
+    the fallback ladder.
 
     Pipelined: a producer thread extracts the next samples'
     audio (its own DB connection — SQLite connections are not
@@ -2179,7 +2208,8 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             t_m = time.time()
             r = transcribe_audio(audio, rate, model_name=model_name,
                                  beam_size=beam_size,
-                                 vad_filter=vad_filter)
+                                 vad_filter=vad_filter,
+                                 temperature=temperature)
             t_trans = time.time() - t_m
             model_times.append((t_trans, sha, audio_s))
             model_by_kind["transcribe"] += t_trans
@@ -2408,6 +2438,15 @@ def main_ai(argv, kind):
                              "chunk (faster; more hallucination on "
                              "non-speech, filtered at search time by "
                              "no_speech_prob)")
+        ap.add_argument("--temperature", type=float, default=None,
+                        help="sampling temperature: omit for "
+                             "faster-whisper's fallback ladder (retry "
+                             "hotter when decoding fails quality "
+                             "checks); 0 = single greedy pass, no "
+                             "fallback retries (faster and "
+                             "deterministic, especially with --no-vad "
+                             "where non-speech otherwise climbs the "
+                             "ladder)")
     if kind == "classify":
         # The single-stage command keeps its historical --model
         # spelling for the backend; "both" uses --classify-model
@@ -2428,6 +2467,8 @@ def main_ai(argv, kind):
     # than one that says so up front.
     need_whisper = kind in ("transcribe", "both")
     need_classify = kind in ("classify", "both")
+    if need_whisper:
+        _validate_temperature(ap, args.temperature)
     if need_whisper:
         try:
             import faster_whisper  # noqa: F401
@@ -2464,7 +2505,8 @@ def main_ai(argv, kind):
         model_name=args.model if need_whisper else "large-v3-turbo",
         classify_backend=classify_backend,
         beam_size=args.beam_size if need_whisper else 5,
-        vad_filter=not args.no_vad if need_whisper else True)
+        vad_filter=not args.no_vad if need_whisper else True,
+        temperature=args.temperature if need_whisper else None)
     db.close()
     print(json.dumps({"kind": kind, "done": done, "skipped": skipped,
                       "timing": {k: v for k, v in timing.items()
@@ -3213,7 +3255,8 @@ def main_backfill(argv):
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
          near_threshold=0.92, write_audio=True, walk_workers=8,
          walk_cache=None, refresh_walk=False, classify_backend="panns",
-         beam_size=5, vad_filter=True, limit=0, no_group=False):
+         beam_size=5, vad_filter=True, temperature=None,
+         limit=0, no_group=False):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
     db = connect_db(db_path)
@@ -3485,7 +3528,8 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                         _t = time.time()
                         r = transcribe_audio(audio, rate,
                                              beam_size=beam_size,
-                                             vad_filter=vad_filter)
+                                             vad_filter=vad_filter,
+                                             temperature=temperature)
                         _model_s += time.time() - _t
                     except Exception as e:  # noqa: BLE001
                         print(f"  transcribe failed for {sha[:16]}: "
@@ -3627,6 +3671,12 @@ def main_rate_sweep(argv):
     ap.add_argument("--no-vad", action="store_true",
                     help="skip Silero VAD: one call over the whole clip "
                          "(faster; more hallucination on non-speech)")
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="sampling temperature: omit for "
+                         "faster-whisper's fallback ladder (retry "
+                         "hotter when decoding fails quality checks); "
+                         "0 = single greedy pass, no fallback retries, "
+                         "so rates are compared on equal footing")
     ap.add_argument("--json", action="store_true",
                     help="machine-readable JSON output")
     args = ap.parse_args(argv)
@@ -3640,6 +3690,7 @@ def main_rate_sweep(argv):
         ap.error("--factors must be comma-separated numbers")
     if not factors or any(f <= 0 for f in factors):
         ap.error("--factors must be positive numbers")
+    _validate_temperature(ap, args.temperature)
     db = connect_db(args.db)
     # Resolve the sample SHA.
     if args.sha:
@@ -3694,7 +3745,8 @@ def main_rate_sweep(argv):
         # effective rate to 16 kHz.
         res = transcribe_audio(audio, rate * f,
                                beam_size=args.beam_size,
-                               vad_filter=not args.no_vad)
+                               vad_filter=not args.no_vad,
+                               temperature=args.temperature)
         if res is None:
             print("faster-whisper is not installed", file=sys.stderr)
             return 1
@@ -3763,6 +3815,13 @@ def main(argv=None):
                     help="skip Silero VAD for --transcribe: one call "
                          "over the whole clip (faster; more hallucination "
                          "on non-speech)")
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="sampling temperature for --transcribe: omit "
+                         "for faster-whisper's fallback ladder (retry "
+                         "hotter when decoding fails quality checks); "
+                         "0 = single greedy pass, no fallback retries "
+                         "(faster and deterministic, especially with "
+                         "--no-vad)")
     ap.add_argument("--classify-model", default="panns",
                     choices=["panns", "clap"],
                     help="classify backend: PANNs CNN14 at 16 kHz "
@@ -3788,6 +3847,7 @@ def main(argv=None):
                          "run's modules, so a bounded timing run (--limit) "
                          "would otherwise pay the full grouping cost")
     args = ap.parse_args(argv)
+    _validate_temperature(ap, args.temperature)
     if args.out is None and not args.no_wav:
         ap.error("--out is required unless --no-wav is given")
     stats, groups = scan(args.root, args.db, args.out,
@@ -3796,6 +3856,7 @@ def main(argv=None):
                          classify_backend=args.classify_model,
                          beam_size=args.beam_size,
                          vad_filter=not args.no_vad,
+                         temperature=args.temperature,
                          near_threshold=args.near_threshold,
                          write_audio=not args.no_wav,
                          walk_workers=args.walk_workers,
