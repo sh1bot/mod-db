@@ -338,16 +338,25 @@ def test5(db, args):
                 buckets["0.8–1.0"] += 1
             elif f < 1.26:
                 buckets["1.0–1.26"] += 1
+            elif f < 1.59:
+                buckets["1.26–1.59"] += 1
+            elif f < 2.0:
+                buckets["1.59–2.0"] += 1
+            elif f < 2.52:
+                buckets["2.0–2.52"] += 1
             else:
-                buckets[">=1.26"] += 1
+                buckets[">=2.52"] += 1
         out("intended factor (428/modal period) distribution:")
         for k in ("<0.4", "0.4–0.63", "0.63–0.8", "0.8–1.0",
-                  "1.0–1.26", ">=1.26"):
+                  "1.0–1.26", "1.26–1.59", "1.59–2.0",
+                  "2.0–2.52", ">=2.52"):
             out(f"  {k}: {buckets.get(k, 0)}")
-        out(f"median intended factor: {factors[len(factors) // 2]:.2f}")
-    out("Criterion: grid 0.8/0.63/0.5/0.4 covers the observed "
-        "distribution; add an upward factor only if intended "
-        "factors above 1.0 are common. Cross-check a few samples "
+        out(f"median intended factor: {factors[len(factors) // 2]:.2f}; "
+            f"min {factors[0]:.2f}, max {factors[-1]:.2f}")
+    out("Criterion: upward factors are already required (same "
+        "line intended at 0.63x and 2.25x, 2026-12-14); grid "
+        "must span roughly 0.4x-2.5x. This distribution settles "
+        "tail weight and spacing. Cross-check a few samples "
         "by rate-sweep: exact range should contain intended factor.")
 
 

@@ -12,6 +12,17 @@ at nominal rate, VAD off by default, `no_speech_prob` as the
 search-time speech filter, provenance (`vad`/`temperature`/
 `beam_size`) on every transcript row, legacy rows NULL.
 
+External cross-reference caveat (2026-12-14): Mod Sample
+Master's transcripts are consistent with feeding raw sample
+bytes to Whisper as if already 16 kHz (equivalent factor
+16000/8287 ≈ 1.93 against nominal-rate transcription) —
+exact on the Afrikan Buzz variant intended at 2.25×, garbage
+on yoafrica's beganafrica intended at 0.63×. Their index is
+therefore evidence for high-rate speech only; absence there
+says nothing about low-rate speech, and it must not be used
+as a negative label when calibrating triggers (test 4) or
+assembling evaluation sets (tests 3/5).
+
 Prerequisites for tests 1–2 and 4: pull the latest snapshot,
 open the DB once with the new code to migrate it, count legacy
 rows (`WHERE vad IS NULL`), decide legacy empties (delete before
@@ -87,7 +98,11 @@ restart configuration:
 - **Protocol:** assemble known speech samples whose intended
   rate is off nominal (beganafrica plus any found by test 5),
   and non-speech controls (instruments, loops, silence-ish).
-  For each: (a) independent grid 0.8/0.63/0.5/0.4,
+  Include an upward-rate case (Afrikan Buzz slot 26, intended
+  2.25×, exact at 1.5×–2.5× on small) alongside beganafrica
+  (0.63×): the grid under test must span both directions,
+  roughly 0.4×–2.5×, not the downward-only 0.8/0.63/0.5/0.4
+  originally sketched. For each: (a) independent grid,
   temperature 0, VAD off; (b) same variants packed with 0.5s
   silence separators, one decode. Sandbox-feasible with
   Whisper small; confirm the winner on turbo.
@@ -113,7 +128,10 @@ restart configuration:
   `%speech%` label scores against transcript outcome, and
   name attestation against outcome. Spot-check transcripts
   near candidate thresholds by ear.
-- **Metrics:** fraction `f` of samples triggered (rescue cost
+- **Metrics:** note correct-rate nsp varies widely by sample
+  (0.030 beganafrica vs 0.306 Afrikan Buzz variant, small
+  model) — thresholds fitted to clean samples will miss
+  backed/reverbed speech. Fraction `f` of samples triggered (rescue cost
   multiplier), trigger precision (fraction triggered that are
   really speech), miss rate below threshold.
 - **Criterion:** thresholds where precision is high enough that
@@ -124,21 +142,29 @@ restart configuration:
 
 ## 5. Grid coverage (factor range and spacing)
 
-- **Decision:** grid factors — range, spacing, and whether an
-  upward factor (>1) is needed. Beganafrica needed 0.4×–0.8×;
-  one sample is not a distribution.
+- **Decision:** grid factors — range and spacing. Whether an
+  upward factor is needed is settled: the same spoken line
+  exists intended at 0.63× (yoafrica beganafrica, exact
+  0.4×–0.8×) and at 2.25× (Afrikan Buzz slot 26, exact
+  1.5×–2.5×), so the grid must span roughly 0.4×–2.5×.
+  Open: how common each tail is, exact spacing (thirds of an
+  octave over that span is ~9 factors; packed-window duration
+  is dominated by the downward variants, upward ones are
+  short), and whether pattern periods can prune the grid
+  per sample.
 - **Protocol:** find speech samples with pattern-period
   evidence of intended rate (played period vs nominal 428),
   across modules; rate-sweep each; record intended factor vs
-  exact-transcript factor range. Include samples played above
-  nominal if any exist.
-- **Metrics:** distribution of intended factors; width of the
-  exact range per sample; whether 0.8/0.63/0.5/0.4 spacing
-  (roughly thirds of an octave) always lands a factor inside
-  the exact range.
+  exact-transcript factor range, in both tails.
+- **Metrics:** distribution of intended factors including
+  both tails (not lumped above 1.26×); width of the exact
+  range per sample; whether thirds-of-an-octave spacing
+  always lands a factor inside the exact range.
 - **Criterion:** grid covers the observed intended-factor
   distribution with at least one factor in each sample's exact
-  range; add upward factor only if intended factors >1 occur.
+  range, at a factor count the packed window (test 3) or the
+  independent-confirmation budget can afford; prune by
+  pattern-period prior if the full grid is too wide.
 - **Cost:** pattern analysis scripting plus sweeps; also the
   feasibility probe for pattern-period aggregation as a
   grid replacement.
@@ -197,9 +223,9 @@ restart configuration:
 |------|------|---------|----------|
 | 1. Turbo rate-sweep | | | |
 | 2. Temperature A/B | | | |
-| 3. Packed vs independent | | | |
+| 3. Packed vs independent | 2026-12-14 (small, sandbox) | Packed exact ×4 repeats on beganafrica (nsp 0.112 vs 0.030 best indep, 5.7s vs 21.6s); packed hallucinated on snare control ("BOOM!" ×4, nsp 0.652) and reversed speech (Arabic script, nsp 0.188) | Packed is a screen, not standalone: needs independent confirmation, stricter nsp threshold, or repeat-text requirement |
 | 4. Trigger calibration | | | |
-| 5. Grid coverage | | | |
+| 5. Grid coverage | 2026-12-14 (partial, small, sandbox) | Same line intended at 0.63× (yoafrica, exact 0.4×–0.8×, best nsp 0.030) and 2.25× (Afrikan Buzz slot 26, exact 1.5×–2.5×, best nsp 0.306); raw-as-16kHz (factor ≈1.93) exact on Buzz, garbage on yoafrica | Upward factors required; grid spans ~0.4×–2.5×. Distribution/spacing still to measure on GPU machine (test 5 proper) |
 | 6. Beam width | | | |
-| 7. Reversed threshold | | | |
-| 8. Name-hint leakage | | | |
+| 7. Reversed threshold | 2026-12-14 (sandbox, 317 samples) | 1 pair ≥0.98 (beganafrica fwd/rev 1.0000), zero pairs 0.92–0.98 and 0.85–0.92; 4 time-symmetric samples | 0.92 threshold provisionally safe; validate on larger subset |
+| 8. Name-hint leakage | 2026-12-14 (small, sandbox) | No echo on control (nsp 0.92→0.80 with hint); correct hint rescued garbled rate (exact, nsp 0.141); wrong hint no effect on good speech (exact, nsp 0.006) | Hinted retry viable, rows flagged hinted; watch control nsp inflation; confirm on larger set |
