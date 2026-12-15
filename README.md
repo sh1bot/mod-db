@@ -525,7 +525,12 @@ ladder) and `transcripts.beam_size`, so rows from different
 configurations can be told apart and targeted later. Rows written
 before provenance existed have NULL in all three; the columns are
 added to an existing DB automatically on first open (guarded
-`ALTER TABLE`, no row rewrite).
+`ALTER TABLE`, no row rewrite). `test_transcribe_options.py`
+covers these options end to end with a stub model and synthetic
+MODs — no GPU or faster-whisper needed:
+`python3 test_transcribe_options.py`. The open design decisions
+for frequency-mismatch-robust transcription, and the experiments
+that settle them, are in `TRANSCRIPTION-TESTS.md`.
 
 **Diagnosing a missed sample (`rate-sweep`):** a MOD sample's
 stored rate is the nominal 8287 Hz, but speech meant to be played
