@@ -2437,15 +2437,26 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         width = shutil.get_terminal_size((120, 20)).columns - 1
         return line[:width].ljust(width)
     _index = 0
-    _current = [""]  # "sha stage module slot" for the progress line
+    _current = [""]  # "cur=<sha>/<stage>" for the progress line
+
+    def _status():
+        # One status line for both the throttled progress print
+        # and the unthrottled per-sample current-sample print, so
+        # percent/throughput/ETA are always present (the latter
+        # overwrites the former and is what is usually on screen).
+        total = len(pending)
+        elapsed = max(time.time() - t0, 0.1)
+        rate = _index / elapsed
+        eta = (total - _index) / rate if rate > 0 else None
+        percent = 100.0 * _index / total if total else 0.0
+        return _fit(
+            f"[{_index}/{total}] {kind} done={done} "
+            f"skipped={skipped} text={text_count} "
+            f"speech={speech_count} {percent:.0f}% {rate:.1f}/s "
+            f"ETA {_mmss(eta)} {_current[0]}")
+
     for (sha, need_t, need_c, mod_path, slot, sample_name) in progress(
-            pending,
-            lambda p: _fit(
-                f"[{p.i}/{p.total}] {kind} done={done} "
-                f"skipped={skipped} text={text_count} "
-                f"speech={speech_count} "
-                f"{p.percent:.0f}% {p.throughput:.1f}/s "
-                f"ETA {p.eta_mmss} {_current[0]}")):
+            pending, lambda p: _status()):
         _index += 1
         if prefetch_q is not None:
             t_q = time.time()
@@ -2490,11 +2501,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             _current[0] = f"cur={sha[:12]}/t"
             _mark_current("transcribe", sha, mod_path, slot,
                           sample_name)
-            print("\r" + _fit(
-                f"[{_index}/{len(pending)}] {kind} done={done} "
-                f"skipped={skipped} text={text_count} "
-                f"speech={speech_count} {_current[0]}"),
-                end="", flush=True)
+            print("\r" + _status(), end="", flush=True)
             t_m = time.time()
             r = transcribe_audio(audio, rate, model_name=model_name,
                                  beam_size=beam_size,
@@ -2527,11 +2534,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             _current[0] = f"cur={sha[:12]}/c"
             _mark_current("classify", sha, mod_path, slot,
                           sample_name)
-            print("\r" + _fit(
-                f"[{_index}/{len(pending)}] {kind} done={done} "
-                f"skipped={skipped} text={text_count} "
-                f"speech={speech_count} {_current[0]}"),
-                end="", flush=True)
+            print("\r" + _status(), end="", flush=True)
             t_m = time.time()
             cls_failed = False
             try:
