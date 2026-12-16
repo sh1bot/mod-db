@@ -972,6 +972,14 @@ def _parse_module_bytes(data, name):
 
     Dispatch as _parse_module, with `name` the inner file name
     (after decompression) deciding the .mod/mod. fast path."""
+    if data.startswith(b".DelekDefleMask."):
+        # Extension collision: .dmf is both X-Tracker (libxmp
+        # reads it) and DefleMask (zlib-compressed chip format,
+        # FM/PSG instruments, no PCM samples to extract).  Name
+        # it plainly so the failure record says why.
+        raise ValueError(
+            "DefleMask module (chip format, not X-Tracker DMF): "
+            "no PCM samples")
     lower = name.lower()
     ext = os.path.splitext(lower)[1]
     if ext in (".mod", ".mdz") or lower.startswith("mod."):

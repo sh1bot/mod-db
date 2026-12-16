@@ -206,6 +206,16 @@ def main():
                      ).fetchone() is not None)
     db.close()
 
+    # DefleMask .dmf: zlib-compressed chip format, extension
+    # collision with X-Tracker DMF.  Clear recorded failure.
+    try:
+        msdb._parse_module_bytes(
+            b".DelekDefleMask.\x18\x06title", "nightime 1.dmf")
+        check("DefleMask rejected with clear error", False)
+    except ValueError as e:
+        check("DefleMask rejected with clear error",
+              "DefleMask" in str(e))
+
     failed_checks = [label for label, ok in CHECKS if not ok]
     print(f"{len(CHECKS) - len(failed_checks)}/{len(CHECKS)} checks passed")
     return 1 if failed_checks else 0
