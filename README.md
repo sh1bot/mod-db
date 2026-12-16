@@ -609,6 +609,18 @@ in-memory audio is provably the same as the file path:
 WAV written from it feed the model arrays differing by at
 most 3e-05 (WAV quantisation).
 
+**Progress and crash marker:** the progress line shows achievement
+as well as throughput — `text=` counts transcripts with text this
+run, `speech=` the likely-speech subset (`no_speech_prob` under
+0.5) — and names the sample in flight (`current=<sha> transcribe
+<module> slot=<n> '<name>'`), updated before each model call. The
+same information is written atomically to `<db>.current` before
+each model call and removed on a clean finish, so a native crash
+(CUDA abort, GPU falling off the bus) leaves the last sample
+attempted identifiable; the next run reports the leftover marker
+at startup. That distinguishes a deterministic crasher sample
+from a transient GPU failure.
+
 **Timing breakdown:** every pass prints a summary at the
 end, and the same numbers are in the JSON it prints:
 wall time and samples/s, model total, first call separately

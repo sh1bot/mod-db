@@ -1,0 +1,134 @@
+"""Tests for AI-pass progress counters and the crash marker.
+
+Run: python3 test_ai_progress.py
+Monkeypatches the models; no GPU or model downloads needed.
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+from contextlib import redirect_stdout, redirect_stderr
+
+import numpy as np
+
+spec = importlib.util.spec_from_file_location(
+    "msdb", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "mod-sample-db.py"))
+msdb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(msdb)
+
+CHECKS = []
+
+
+def check(label, cond):
+    CHECKS.append((label, bool(cond)))
+    print(("ok  " if cond else "FAIL"), label)
+
+
+def seed_db(path, n=3):
+    db = msdb.connect_db(path)
+    db.execute("INSERT INTO mods VALUES ('modsha','/mods/song.mod','song',0)")
+    shas = []
+    for i in range(n):
+        sha = hashlib.sha256(f"sample-{i}".encode()).hexdigest()
+        shas.append(sha)
+        db.execute(
+            "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?)",
+            (sha, b"", b"", 100, 100, 0, 0, None, 8287))
+        db.execute(
+            "INSERT INTO occurrences VALUES (NULL,?,?,?,?,?)",
+            (sha, "modsha", i + 1, f"voice{i}", 64))
+    db.commit()
+    return db, shas
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="msdb-ai-progress-")
+    db_path = os.path.join(tmp, "mods.db")
+    db, shas = seed_db(db_path)
+
+    # Audio extraction stubbed: every sample has audio.
+    msdb._extract_sample_audio = (
+        lambda db_, sha, cache=None: (np.zeros(8000), 8000))
+    results = iter([
+        {"model": "m", "language": "en", "text": "hello world",
+         "confidence": 0.9, "no_speech_prob": 0.05,
+         "vad": 0, "temperature": 0.0, "beam_size": 5},
+        {"model": "m", "language": "en", "text": "garbage",
+         "confidence": 0.4, "no_speech_prob": 0.9,
+         "vad": 0, "temperature": 0.0, "beam_size": 5},
+        {"model": "m", "language": "en", "text": "",
+         "confidence": None, "no_speech_prob": 1.0,
+         "vad": 0, "temperature": 0.0, "beam_size": 5},
+    ])
+    msdb.transcribe_audio = lambda *a, **k: next(results)
+    msdb.classify_audio = lambda *a, **k: [("Speech", 0.9)]
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        done, skipped, _ = msdb._ai_pass(db, "both")
+    text = out.getvalue()
+    check("done=3", done == 3)
+    check("progress shows text=2 speech=1",
+          "text=2" in text and "speech=1" in text)
+    check("progress shows current sample + module + slot",
+          "current=" in text and "song.mod" in text and "slot=" in text)
+    check("marker removed after clean finish",
+          not os.path.exists(db_path + ".current"))
+    db.close()
+
+    # Crash simulation: model raises mid-pass; marker must remain
+    # naming the sample in flight, and the next run must report it.
+    db2_path = os.path.join(tmp, "mods2.db")
+    db, shas = seed_db(db2_path)
+    calls = {"n": 0}
+
+    def crashing(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated CUDA abort")
+        return {"model": "m", "language": "en", "text": "hi",
+                "confidence": 0.9, "no_speech_prob": 0.1,
+                "vad": 0, "temperature": 0.0, "beam_size": 5}
+
+    msdb.transcribe_audio = crashing
+    try:
+        with redirect_stdout(io.StringIO()):
+            msdb._ai_pass(db, "both")
+        crashed = False
+    except RuntimeError:
+        crashed = True
+    check("crash propagates", crashed)
+    marker = db2_path + ".current"
+    check("marker remains after crash", os.path.exists(marker))
+    if os.path.exists(marker):
+        prev = json.load(open(marker))
+        check("marker names stage/module/slot",
+              prev["stage"] == "transcribe"
+              and prev["module"] == "/mods/song.mod"
+              and prev["slot"] in (1, 2, 3)
+              and len(prev["sha"]) == 64)
+    # Next run reports the leftover marker at startup.
+    msdb.transcribe_audio = lambda *a, **k: {
+        "model": "m", "language": "en", "text": "hi",
+        "confidence": 0.9, "no_speech_prob": 0.1,
+        "vad": 0, "temperature": 0.0, "beam_size": 5}
+    err = io.StringIO()
+    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+        msdb._ai_pass(db, "both")
+    check("next run reports previous crash sample",
+          "previous both run stopped at sample" in err.getvalue())
+    check("marker cleared after recovery run",
+          not os.path.exists(marker))
+    db.close()
+
+    failed = [label for label, ok in CHECKS if not ok]
+    print(f"{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

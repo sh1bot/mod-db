@@ -2014,8 +2014,10 @@ def _extract_sample_audio(db, sample_sha, module_cache=None):
 
 
 def _pending_shas(db, kind, force=False, label_model=None):
-    """(SHA, needs transcript, needs labels) still missing a
-    result, ordered by source module.
+    """(SHA, needs transcript, needs labels, module path, slot,
+    sample name) still missing a result, ordered by source module.
+    Path/slot/name are the first occurrence's, for progress and
+    crash-marker reporting; None for orphan samples.
 
     kind is "transcribe", "classify" or "both".  For the
     single-stage kinds the flags are constants (the pending
@@ -2037,18 +2039,18 @@ def _pending_shas(db, kind, force=False, label_model=None):
     the pass is still deterministic.
     """
     if kind == "transcribe":
-        cols = "s.sha256, 1 AS need_t, 0 AS need_c"
+        cols = "s.sha256, 1 AS need_t, 0 AS need_c, m.path, o.slot, o.sample_name"
         where = ("s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
                  if not force else "1")
         params = ()
     elif kind == "classify":
-        cols = "s.sha256, 0 AS need_t, 1 AS need_c"
+        cols = "s.sha256, 0 AS need_t, 1 AS need_c, m.path, o.slot, o.sample_name"
         where = ("s.sha256 NOT IN (SELECT sample_sha FROM labels "
                  "WHERE model=?)" if not force else "1")
         params = (label_model,) if not force else ()
     else:  # "both": missing either stage
         if force:
-            cols = "s.sha256, 1 AS need_t, 1 AS need_c"
+            cols = "s.sha256, 1 AS need_t, 1 AS need_c, m.path, o.slot, o.sample_name"
             where = "1"
             params = ()
         else:
@@ -2056,12 +2058,14 @@ def _pending_shas(db, kind, force=False, label_model=None):
                     "(s.sha256 NOT IN (SELECT sample_sha FROM transcripts))"
                     " AS need_t, "
                     "(s.sha256 NOT IN (SELECT sample_sha FROM labels "
-                    "WHERE model=?)) AS need_c")
+                    "WHERE model=?)) AS need_c, "
+                    "m.path, o.slot, o.sample_name")
             where = ("(s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
                      " OR s.sha256 NOT IN (SELECT sample_sha FROM labels "
                      "WHERE model=?))")
             params = (label_model, label_model)
-    return [(r[0], bool(r[1]), bool(r[2])) for r in db.execute(
+    return [(r[0], bool(r[1]), bool(r[2]), r[3], r[4], r[5])
+            for r in db.execute(
         f"SELECT {cols} FROM samples s "
         "LEFT JOIN (SELECT sample_sha, MIN(id) AS fid FROM occurrences "
         "           GROUP BY sample_sha) f ON f.sample_sha = s.sha256 "
@@ -2197,6 +2201,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         pending = pending[:limit]
     shas = [p[0] for p in pending]
     done = skipped = 0
+    # Achievement counters for the progress line: transcripts with
+    # text, and of those the likely-speech subset (no_speech_prob
+    # under 0.5) — the spoken-word samples this pass exists to
+    # find, as opposed to files merely visited.
+    text_count = 0
+    speech_count = 0
     submitted = 0  # writer jobs submitted (up to 2 per sample)
     acked = 0      # writer jobs acknowledged as committed
     # Per-stage skips for "both": pending samples that already
@@ -2249,6 +2259,48 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     # in-memory DB there is no path to open a second connection
     # on, so extraction stays inline (same behaviour, no overlap).
     db_path = db.execute("PRAGMA database_list").fetchone()[2]
+    # Crash marker: before each model call, the sample about to be
+    # processed is written to <db>.current (atomically) and shown
+    # on the progress line, so a native crash (CUDA abort, core
+    # dump) leaves the last sample attempted identifiable instead
+    # of only a progress count.  A clean finish removes it; a
+    # marker found at startup means the previous run died on that
+    # sample, which is exactly the evidence needed to tell a
+    # deterministic crasher from a transient GPU failure.
+    marker_path = f"{db_path}.current" if db_path else None
+    if marker_path and os.path.exists(marker_path):
+        try:
+            with open(marker_path, encoding="utf-8") as f:
+                prev = json.load(f)
+            print(f"  previous {prev.get('kind')} run stopped at "
+                  f"sample {str(prev.get('sha'))[:16]} "
+                  f"({prev.get('stage')}, module "
+                  f"{prev.get('module')}, slot {prev.get('slot')}, "
+                  f"name {prev.get('name')!r}) — crash marker left "
+                  f"behind", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+
+    def _mark_current(stage, sha, module, slot, name):
+        if not marker_path:
+            return
+        tmp = f"{marker_path}.tmp-{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"kind": kind, "stage": stage, "sha": sha,
+                           "module": module, "slot": slot,
+                           "name": name}, f)
+            os.replace(tmp, marker_path)
+        except OSError:
+            pass
+
+    def _clear_marker():
+        if marker_path:
+            try:
+                os.unlink(marker_path)
+            except OSError:
+                pass
+
     prefetch_q = None
     if db_path:
         prefetch_q = queue.Queue(maxsize=4)
@@ -2367,12 +2419,16 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             daemon=True)
         writer_thread.start()
     n_samples = 0  # samples where at least one stage ran
-    for (sha, need_t, need_c) in progress(
+    _index = 0
+    _current = [""]  # "sha stage module slot" for the progress line
+    for (sha, need_t, need_c, mod_path, slot, sample_name) in progress(
             pending,
             lambda p: f"[{p.i}/{p.total}] {kind} done={done} "
-                      f"skipped={skipped} "
+                      f"skipped={skipped} text={text_count} "
+                      f"speech={speech_count} "
                       f"{p.percent:.0f}% {p.throughput:.1f} samples/s "
-                      f"ETA {p.eta_mmss}"):
+                      f"ETA {p.eta_mmss} {_current[0]}"):
+        _index += 1
         if prefetch_q is not None:
             t_q = time.time()
             item = prefetch_q.get()
@@ -2411,6 +2467,15 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         jobs = []
         did_any = False
         if need_t:
+            _current[0] = (f"current={sha[:16]} transcribe "
+                           f"{os.path.basename(mod_path or '')} "
+                           f"slot={slot} {sample_name!r}")
+            _mark_current("transcribe", sha, mod_path, slot,
+                          sample_name)
+            print(f"\r[{_index}/{len(pending)}] {kind} done={done} "
+                  f"skipped={skipped} text={text_count} "
+                  f"speech={speech_count} {_current[0]}",
+                  end="", flush=True)
             t_m = time.time()
             r = transcribe_audio(audio, rate, model_name=model_name,
                                  beam_size=beam_size,
@@ -2424,6 +2489,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       "installed (pip install faster-whisper)",
                       file=sys.stderr)
                 _shutdown_writer()
+                _clear_marker()
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
                     queue_wait_s, db_s, writer_wait_s,
@@ -2431,7 +2497,21 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                     skip_t=skip_t, skip_c=skip_c)
             jobs.append(("transcribe", sha, r))
             did_any = True
+            if r["text"]:
+                text_count += 1
+                if (r["no_speech_prob"] is not None
+                        and r["no_speech_prob"] < 0.5):
+                    speech_count += 1
         if need_c:
+            _current[0] = (f"current={sha[:16]} classify "
+                           f"{os.path.basename(mod_path or '')} "
+                           f"slot={slot} {sample_name!r}")
+            _mark_current("classify", sha, mod_path, slot,
+                          sample_name)
+            print(f"\r[{_index}/{len(pending)}] {kind} done={done} "
+                  f"skipped={skipped} text={text_count} "
+                  f"speech={speech_count} {_current[0]}",
+                  end="", flush=True)
             t_m = time.time()
             cls_failed = False
             try:
@@ -2458,6 +2538,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                       "(pip install transformers soundfile) for CLAP",
                       file=sys.stderr)
                 _shutdown_writer()
+                _clear_marker()
                 return done, skipped, _timing_summary(
                     time.time() - t0, extract_s, commit_s, model_times,
                     queue_wait_s, db_s, writer_wait_s,
@@ -2501,6 +2582,7 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             print(f"  writer stopped early: {submitted - acked} of "
                   f"{submitted} results were not written",
                   file=sys.stderr)
+    _clear_marker()
     timing = _timing_summary(time.time() - t0, extract_s, commit_s,
                              model_times, queue_wait_s, db_s,
                              writer_wait_s, n_samples=n_samples,
