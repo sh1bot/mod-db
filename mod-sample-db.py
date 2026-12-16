@@ -838,7 +838,10 @@ def _libmagic_desc(path):
     """
     import subprocess
     try:
-        r = subprocess.run(["file", "--brief", path],
+        # -z: look inside compressed data, so a gzipped readme
+        # reports as text and a compressed module by its inner
+        # type, not just "gzip compressed data".
+        r = subprocess.run(["file", "--brief", "-z", path],
                            capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2427,15 +2430,22 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             daemon=True)
         writer_thread.start()
     n_samples = 0  # samples where at least one stage ran
+    import shutil
+    def _fit(line):
+        # One physical line: a wrapped progress line defeats the
+        # carriage-return redraw and scrolls the terminal.
+        width = shutil.get_terminal_size((120, 20)).columns - 1
+        return line[:width].ljust(width)
     _index = 0
     _current = [""]  # "sha stage module slot" for the progress line
     for (sha, need_t, need_c, mod_path, slot, sample_name) in progress(
             pending,
-            lambda p: f"[{p.i}/{p.total}] {kind} done={done} "
-                      f"skipped={skipped} text={text_count} "
-                      f"speech={speech_count} "
-                      f"{p.percent:.0f}% {p.throughput:.1f} samples/s "
-                      f"ETA {p.eta_mmss} {_current[0]}"):
+            lambda p: _fit(
+                f"[{p.i}/{p.total}] {kind} done={done} "
+                f"skipped={skipped} text={text_count} "
+                f"speech={speech_count} "
+                f"{p.percent:.0f}% {p.throughput:.1f}/s "
+                f"ETA {p.eta_mmss} {_current[0]}")):
         _index += 1
         if prefetch_q is not None:
             t_q = time.time()
@@ -2475,15 +2485,16 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
         jobs = []
         did_any = False
         if need_t:
-            _current[0] = (f"current={sha[:16]} transcribe "
-                           f"{os.path.basename(mod_path or '')} "
-                           f"slot={slot} {sample_name!r}")
+            # Compact: full module/slot/name live in the marker
+            # file; the line only needs the SHA to identify it.
+            _current[0] = f"cur={sha[:12]}/t"
             _mark_current("transcribe", sha, mod_path, slot,
                           sample_name)
-            print(f"\r[{_index}/{len(pending)}] {kind} done={done} "
-                  f"skipped={skipped} text={text_count} "
-                  f"speech={speech_count} {_current[0]}",
-                  end="", flush=True)
+            print("\r" + _fit(
+                f"[{_index}/{len(pending)}] {kind} done={done} "
+                f"skipped={skipped} text={text_count} "
+                f"speech={speech_count} {_current[0]}"),
+                end="", flush=True)
             t_m = time.time()
             r = transcribe_audio(audio, rate, model_name=model_name,
                                  beam_size=beam_size,
@@ -2511,15 +2522,16 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                         and r["no_speech_prob"] < 0.5):
                     speech_count += 1
         if need_c:
-            _current[0] = (f"current={sha[:16]} classify "
-                           f"{os.path.basename(mod_path or '')} "
-                           f"slot={slot} {sample_name!r}")
+            # Compact: full module/slot/name live in the marker
+            # file; the line only needs the SHA to identify it.
+            _current[0] = f"cur={sha[:12]}/c"
             _mark_current("classify", sha, mod_path, slot,
                           sample_name)
-            print(f"\r[{_index}/{len(pending)}] {kind} done={done} "
-                  f"skipped={skipped} text={text_count} "
-                  f"speech={speech_count} {_current[0]}",
-                  end="", flush=True)
+            print("\r" + _fit(
+                f"[{_index}/{len(pending)}] {kind} done={done} "
+                f"skipped={skipped} text={text_count} "
+                f"speech={speech_count} {_current[0]}"),
+                end="", flush=True)
             t_m = time.time()
             cls_failed = False
             try:

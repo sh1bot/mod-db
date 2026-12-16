@@ -74,8 +74,8 @@ def main():
     check("done=3", done == 3)
     check("progress shows text=2 speech=1",
           "text=2" in text and "speech=1" in text)
-    check("progress shows current sample + module + slot",
-          "current=" in text and "song.mod" in text and "slot=" in text)
+    check("progress shows current sample",
+          "cur=" in text)
     check("marker removed after clean finish",
           not os.path.exists(db_path + ".current"))
     db.close()
