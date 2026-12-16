@@ -65,15 +65,17 @@ def main():
          "vad": 0, "temperature": 0.0, "beam_size": 5},
     ])
     msdb.transcribe_audio = lambda *a, **k: next(results)
-    msdb.classify_audio = lambda *a, **k: [("Speech", 0.9)]
+    label_results = iter([[("Speech", 0.9)], [("Music", 0.9)],
+                          [("Male speech, man speaking", 0.4)]])
+    msdb.classify_audio = lambda *a, **k: next(label_results)
 
     out = io.StringIO()
     with redirect_stdout(out):
         done, skipped, _ = msdb._ai_pass(db, "both")
     text = out.getvalue()
     check("done=3", done == 3)
-    check("progress shows text=2 speech=1",
-          "text=2" in text and "speech=1" in text)
+    check("progress shows text=2 speech=2 (PANNs-based)",
+          "text=2" in text and "speech=2" in text)
     check("progress shows ETA and throughput", "ETA" in text and "/s" in text)
     check("progress shows current sample",
           "cur=" in text)
@@ -95,6 +97,7 @@ def main():
                 "confidence": 0.9, "no_speech_prob": 0.1,
                 "vad": 0, "temperature": 0.0, "beam_size": 5}
 
+    msdb.classify_audio = lambda *a, **k: [("Music", 0.9)]
     msdb.transcribe_audio = crashing
     try:
         with redirect_stdout(io.StringIO()):

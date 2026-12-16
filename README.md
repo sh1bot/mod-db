@@ -611,8 +611,11 @@ most 3e-05 (WAV quantisation).
 
 **Progress and crash marker:** the progress line shows achievement
 as well as throughput — `text=` counts transcripts with text this
-run, `speech=` the likely-speech subset (`no_speech_prob` under
-0.5) — and names the sample in flight (`current=<sha> transcribe
+run, `speech=` samples PANNs labels as speech at score ≥ 0.3
+(Whisper's `no_speech_prob` is exactly 0.0 on every text row in
+the large-v3-turbo/FP16/temperature-0/VAD-off configuration, so it
+cannot grade speech presence there; PANNs lands at ~3.6%) — and
+names the sample in flight (`current=<sha> transcribe
 <module> slot=<n> '<name>'`), updated before each model call. The
 same information is written atomically to `<db>.current` before
 each model call and removed on a clean finish, so a native crash

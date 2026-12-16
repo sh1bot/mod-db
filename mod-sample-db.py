@@ -2213,9 +2213,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
     shas = [p[0] for p in pending]
     done = skipped = 0
     # Achievement counters for the progress line: transcripts with
-    # text, and of those the likely-speech subset (no_speech_prob
-    # under 0.5) — the spoken-word samples this pass exists to
-    # find, as opposed to files merely visited.
+    # text, and samples PANNs labels as speech (score >= 0.3) —
+    # the spoken-word samples this pass exists to find, as opposed
+    # to files merely visited.  Not Whisper's no_speech_prob: on
+    # large-v3-turbo/FP16/temperature-0/VAD-off it is exactly 0.0
+    # on every text row (measured 2026-12-15, 65,600 rows), while
+    # PANNs speech labels land at a plausible ~3.6% at >= 0.3.
     text_count = 0
     speech_count = 0
     submitted = 0  # writer jobs submitted (up to 2 per sample)
@@ -2525,9 +2528,6 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             did_any = True
             if r["text"]:
                 text_count += 1
-                if (r["no_speech_prob"] is not None
-                        and r["no_speech_prob"] < 0.5):
-                    speech_count += 1
         if need_c:
             # Compact: full module/slot/name live in the marker
             # file; the line only needs the SHA to identify it.
@@ -2573,6 +2573,13 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 model_by_kind["classify"] += t_cls
                 jobs.append(("classify", sha, labels))
                 did_any = True
+                if any(score >= 0.3 and (
+                        "speech" in label.lower()
+                        or label in ("Conversation",
+                                     "Narration, monologue",
+                                     "Whispering"))
+                       for label, score in labels):
+                    speech_count += 1
         if not jobs:
             continue
         n_samples += 1
