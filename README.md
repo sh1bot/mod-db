@@ -253,6 +253,24 @@ just `data` is ambiguous and worth a closer look. libmagic is
 only a second opinion: the parsers decide, and it has no entry
 for several libxmp-only formats.
 
+Compressed modules are expanded before parsing: gzip, zip/deflate,
+bzip2, xz, zstd and zlib layers (up to four nested) are detected by
+magic bytes, whether the file is named `song.mod` with compressed
+contents, `song.mod.gz`, or a standard compressed-tracker name
+(`.xmz`/`.s3z`/`.itz`/`.mdz`). Each layer is streamed with a
+256 MiB expanded-size cap, so a decompression bomb is recorded as
+a failure instead of exhausting memory. The hash recorded in `mods` is over the
+*expanded* bytes, so the same module stored plain, gzipped and
+zipped is one module. A zip holding several modules is not a
+single module and is recorded as a failure, not silently reduced
+to one entry; bare archive names (`songs.zip`) are not collected
+by the walk at all. Failures are recorded in `failed_modules`
+(expanded hash, path, error, libmagic verdict) and skipped by
+default on later scans instead of being re-attempted every run;
+`--retry-failed` re-attempts them after a parser upgrade, deleting
+rows that now parse. The coverage audit is then one query:
+`SELECT libmagic, COUNT(*) FROM failed_modules GROUP BY 1`.
+
 One SQLite file (`--db`) plus one WAV per unique sample in `--out`,
 named `<sha256[:16]>.wav`. That split is deliberate:
 

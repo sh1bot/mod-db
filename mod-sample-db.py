@@ -214,28 +214,41 @@ def _is_module_name(name):
     """True when `name` looks like a module file.
 
     Either the extension is in MODULE_EXTS ("song.mod") or the
-    Amiga/ST prefix form ("mod.song", "xm.song", ...).  This is
-    only a name check — the parser still decides by contents, so
-    a non-module named "mod.readme" is collected and then skipped
-    with a note, the same as a "song.mod" that is not a MOD.
+    Amiga/ST prefix form ("mod.song", "xm.song", ...), optionally
+    with one compression suffix ("song.mod.gz", "mod.song.zip"):
+    compressed modules are expanded before parsing (see _expand).
+    A bare archive name ("songs.zip") is not collected — it may
+    hold many modules or none, which is a coverage decision, not
+    a name check.  This is only a name check — the parser still
+    decides by contents, so a non-module named "mod.readme" is
+    collected and then skipped with a note, the same as a
+    "song.mod" that is not a MOD.
     """
     lower = name.lower()
+    # Standard compressed-tracker names: zip-compressed XM/S3M/IT/MOD.
+    for suffix, base in ((".xmz", ".xm"), (".s3z", ".s3m"),
+                         (".itz", ".it"), (".mdz", ".mod")):
+        if lower.endswith(suffix):
+            lower = lower[:-len(suffix)] + base
+            break
+    for suffix in (".gz", ".zip", ".bz2", ".xz", ".zst", ".zz"):
+        if lower.endswith(suffix):
+            lower = lower[:-len(suffix)]
+            break
     if os.path.splitext(lower)[1] in MODULE_EXTS:
         return True
     return lower.startswith(_MODULE_PREFIXES)
 
 # ---------------------------------------------------------------- MOD parsing
 
-def parse_mod(path):
-    """Return (song_name, [sample, ...]) for a ProTracker MOD file.
+def parse_mod_bytes(raw, label="<bytes>"):
+    """Return (song_name, [sample, ...]) for ProTracker MOD bytes.
 
     Each sample dict: name, data (int8 numpy array, signed), length,
     loop_start, loop_len, volume, finetune.
     """
-    with open(path, "rb") as f:
-        raw = f.read()
     if len(raw) < 1084:
-        raise ValueError(f"{path}: too short for a MOD header ({len(raw)} bytes)")
+        raise ValueError(f"{label}: too short for a MOD header ({len(raw)} bytes)")
     magic = raw[1080:1084]
     if magic in MAGICS_31:
         n_samples, header_end = 31, 1084
@@ -275,6 +288,28 @@ def parse_mod(path):
             arr = np.pad(arr, (0, n - len(arr)))
         s["data"] = arr
     return song_name, samples
+
+
+def parse_mod(path):
+    with open(path, "rb") as f:
+        return parse_mod_bytes(f.read(), path)
+
+
+def parse_trackmod_bytes(data, name="module.xm"):
+    """parse_trackmod from bytes, via a temp file (trackmod's
+    load_module takes a path).  The suffix preserves the format
+    hint from the (inner) file name."""
+    import tempfile
+    suffix = os.path.splitext(name)[1].lower() or ".mod"
+    suffix = {".xmz": ".xm", ".s3z": ".s3m",
+              ".itz": ".it", ".mdz": ".mod"}.get(suffix, suffix)
+    fd, tmp = tempfile.mkstemp(suffix=suffix)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return parse_trackmod(tmp)
+    finally:
+        os.unlink(tmp)
 
 
 def parse_trackmod(path):
@@ -748,7 +783,7 @@ def _trackmod_stereo_sample(data, offset):
     }
 
 
-def parse_libxmp(path):
+def parse_libxmp_bytes(data):
     """Return (song_name, [sample, ...]) for .xm/.s3m/.it via libxmp.
 
     Same shape as parse_trackmod (name, data in int8 scale, length,
@@ -764,8 +799,6 @@ def parse_libxmp(path):
     lib = _load_libxmp()
     if lib is None:
         raise RuntimeError("libxmp is not installed")
-    with open(path, "rb") as f:
-        data = f.read()
     song_name, raw = _xmp_read_module(lib, data)
     hdr_name = _song_name(data)
     if hdr_name is not None:
@@ -786,6 +819,11 @@ def parse_libxmp(path):
             raise RuntimeError("libxmp: stereo sample in non-IT module")
         samples.append(_libxmp_sample(r, h))
     return song_name.strip(), samples
+
+
+def parse_libxmp(path):
+    with open(path, "rb") as f:
+        return parse_libxmp_bytes(f.read())
 
 
 def _libmagic_desc(path):
@@ -815,9 +853,143 @@ def _libmagic_desc(path):
     return desc
 
 
+MAX_EXPANDED_BYTES = 256 * 1024 * 1024
+
+
+def _capped(expanded, name):
+    if len(expanded) > MAX_EXPANDED_BYTES:
+        raise ValueError(
+            f"{name}: expanded size exceeds "
+            f"{MAX_EXPANDED_BYTES // (1024 * 1024)} MiB cap")
+    return expanded
+
+
+def _decompress_once(data, name):
+    """One decompression layer: (expanded, inner_name), or None
+    when `data` carries no recognised compression magic.  Raises
+    when the magic matches but the data will not expand (corrupt
+    or truncated), so the caller records a failure rather than
+    feeding compressed bytes to the parsers.  A zip/deflate
+    archive expands only when it holds a single module (or a
+    single file): a multi-module archive is a collection, not a
+    module, and is reported as a failure for a later archive
+    pass rather than silently taking one entry.  Each layer is
+    streamed with a MAX_EXPANDED_BYTES cap (reading cap+1 bytes),
+    so a decompression bomb raises a recorded failure instead of
+    allocating gigabytes and dying unrecorded."""
+    import bz2
+    import gzip
+    import io
+    import lzma
+    import zipfile
+    import zlib
+    lower = name.lower()
+    if data[:2] == b"\x1f\x8b":  # gzip
+        inner = name[:-3] if lower.endswith(".gz") else name
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:
+            return _capped(g.read(MAX_EXPANDED_BYTES + 1), name), inner
+    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06"):  # zip / deflate
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            entries = [i for i in z.infolist() if not i.is_dir()]
+            modules = [i for i in entries
+                       if _is_module_name(os.path.basename(i.filename))]
+            if len(modules) == 1:
+                pick = modules[0]
+            elif len(entries) == 1:
+                pick = entries[0]
+            else:
+                raise ValueError(
+                    f"archive with {len(entries)} entries "
+                    f"({len(modules)} modules): not a single module")
+            if pick.file_size > MAX_EXPANDED_BYTES:
+                raise ValueError(
+                    f"{name}: zip entry expanded size "
+                    f"{pick.file_size} exceeds "
+                    f"{MAX_EXPANDED_BYTES // (1024 * 1024)} MiB cap")
+            with z.open(pick) as entry:
+                return (_capped(entry.read(MAX_EXPANDED_BYTES + 1), name),
+                        os.path.basename(pick.filename))
+    if data[:3] == b"BZh" and data[3:4].isdigit():  # bzip2
+        inner = name[:-4] if lower.endswith(".bz2") else name
+        return (_capped(bz2.BZ2Decompressor().decompress(
+                    data, MAX_EXPANDED_BYTES + 1), name), inner)
+    if data[:6] == b"\xfd7zXZ\x00":  # xz
+        inner = name[:-3] if lower.endswith(".xz") else name
+        return (_capped(lzma.LZMADecompressor().decompress(
+                    data, MAX_EXPANDED_BYTES + 1), name), inner)
+    if data[:4] == b"\x28\xb5\x2f\xfd":  # zstd
+        try:
+            from compression import zstd
+        except ImportError:
+            try:
+                import zstandard as zstd
+            except ImportError:
+                raise ValueError(
+                    "zstd-compressed module: no zstd decoder "
+                    "(needs Python 3.14+ or the zstandard package)")
+        inner = name[:-4] if lower.endswith(".zst") else name
+        try:
+            expanded = zstd.decompress(
+                data, max_output_size=MAX_EXPANDED_BYTES + 1)
+        except TypeError:
+            expanded = zstd.decompress(data)
+        return _capped(expanded, name), inner
+    if (len(data) >= 2 and data[0] == 0x78
+            and (data[0] * 256 + data[1]) % 31 == 0):  # zlib
+        return (_capped(zlib.decompressobj().decompress(
+                    data, MAX_EXPANDED_BYTES + 1), name), name)
+    return None
+
+
+def _expand(data, name):
+    """Expand up to 4 nested compression layers (zip of gzip,
+    etc.): (expanded_bytes, inner_name).  Uncompressed data is
+    returned unchanged.  A 31-sample MOD magic at offset 1080
+    short-circuits: the song title could otherwise alias a
+    compression magic."""
+    for _ in range(4):
+        if len(data) >= 1084 and data[1080:1084] in MAGICS_31:
+            break
+        step = _decompress_once(data, name)
+        if step is None:
+            break
+        data, name = step
+    return data, name
+
+
+def _read_expanded(path):
+    """(expanded_bytes, inner_name) for a module file, expanding
+    gzip/zip/deflate/bzip2/xz/zstd/zlib layers first.  The hash
+    recorded for a module is over these expanded bytes, so the
+    same module stored plain, gzipped and zipped is one module."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    return _expand(raw, os.path.basename(path))
+
+
+def _parse_module_bytes(data, name):
+    """(song_name, [sample, ...]) for expanded module bytes.
+
+    Dispatch as _parse_module, with `name` the inner file name
+    (after decompression) deciding the .mod/mod. fast path."""
+    lower = name.lower()
+    ext = os.path.splitext(lower)[1]
+    if ext in (".mod", ".mdz") or lower.startswith("mod."):
+        try:
+            return parse_mod_bytes(data, name)
+        except Exception:
+            pass  # misnamed: fall through to content-based parsers
+    try:
+        return parse_libxmp_bytes(data)
+    except Exception:
+        return parse_trackmod_bytes(data, name)
+
+
 def _parse_module(path):
     """(song_name, [sample, ...]) for a module, by extension and contents.
 
+    Compressed modules (gzip, zip/deflate, bzip2, xz, zstd, zlib)
+    are expanded first and parsed from the expanded bytes.
     .mod goes through parse_mod (hand-rolled, exact, fast); a .mod
     that is not really a MOD falls through to the content-based
     parsers.  .xm/.s3m/.it and the other libxmp formats (and
@@ -832,17 +1004,8 @@ def _parse_module(path):
     the single dispatch point: the scan and _extract_sample_audio
     both use it.
     """
-    name = os.path.basename(path).lower()
-    ext = os.path.splitext(name)[1]
-    if ext == ".mod" or name.startswith("mod."):
-        try:
-            return parse_mod(path)
-        except Exception:
-            pass  # misnamed: fall through to content-based parsers
-    try:
-        return parse_libxmp(path)
-    except Exception:
-        return parse_trackmod(path)
+    data, name = _read_expanded(path)
+    return _parse_module_bytes(data, name)
 
 
 def unlooped(data, loop_start, loop_len):
@@ -1231,6 +1394,17 @@ CREATE TABLE IF NOT EXISTS labels(
   PRIMARY KEY(sample_sha, model, label));
 CREATE TABLE IF NOT EXISTS groups(
   sample_sha TEXT PRIMARY KEY, group_id TEXT);
+-- Modules no parser could read, keyed by the same expanded-bytes
+-- hash mods uses (raw file hash when decompression itself
+-- failed).  The scan skips these by default instead of
+-- re-attempting the parse (and the libmagic subprocess) on every
+-- run; --retry-failed re-attempts them, for after a parser
+-- upgrade, deleting rows that now parse.  The libmagic column
+-- makes the coverage audit one query: SELECT libmagic, COUNT(*)
+-- FROM failed_modules GROUP BY 1.
+CREATE TABLE IF NOT EXISTS failed_modules(
+  mod_sha TEXT PRIMARY KEY, path TEXT, error TEXT, libmagic TEXT,
+  first_seen REAL);
 """
 
 CLAP_PROMPTS = [
@@ -3291,7 +3465,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
          near_threshold=0.92, write_audio=True, walk_workers=8,
          walk_cache=None, refresh_walk=False, classify_backend="panns",
          beam_size=5, vad_filter=False, temperature=None,
-         limit=0, no_group=False):
+         limit=0, no_group=False, retry_failed=False):
     if write_audio:
         os.makedirs(out_dir, exist_ok=True)
     db = connect_db(db_path)
@@ -3409,7 +3583,8 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         # limit are untouched — a later run without --limit picks
         # them up.  0 (the default) means no limit.
         mod_files = mod_files[:limit]
-    stats = {"mods": 0, "mods_skipped": 0, "slots": 0, "empty_slots": 0,
+    stats = {"mods": 0, "mods_skipped": 0, "failed_skipped": 0,
+             "failed_new": 0, "slots": 0, "empty_slots": 0,
              "unique_exact": 0, "new_samples": 0, "wav_bytes": 0}
     import time
     _t0 = time.time()
@@ -3448,6 +3623,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                                    f"{os.path.basename(p.value)[:40]:40s} "
                                    f"mods={stats['mods']} "
                                    f"skipped={stats['mods_skipped']} "
+                                   f"failed={stats['failed_skipped'] + stats['failed_new']} "
                                    f"new_samples={stats['new_samples']} "
                                    f"{p.throughput:.1f} mods/s "
                                    f"ETA {p.eta_mmss}"):
@@ -3466,6 +3642,9 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         _t_read = 0.0
         _t_memo_commit = 0.0
         _st = None
+        _data = None          # expanded bytes, when read this run
+        _inner_name = os.path.basename(path)
+        _expand_error = None
         try:
             _st = os.stat(path)
             _memo = db.execute(
@@ -3478,7 +3657,18 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         if mod_sha is None:
             _tr = time.time()
             with open(path, "rb") as f:
-                mod_sha = hashlib.sha256(f.read()).hexdigest()
+                _raw = f.read()
+            try:
+                _data, _inner_name = _expand(
+                    _raw, os.path.basename(path))
+            except Exception as e:  # noqa: BLE001 - recorded below
+                _expand_error = e
+                _data = _raw
+            # Hash of the expanded data: the same module plain,
+            # gzipped and zipped is one module.  When expansion
+            # itself failed there is no expanded data, so the
+            # failure is keyed by the raw file hash.
+            mod_sha = hashlib.sha256(_data).hexdigest()
             _t_read = time.time() - _tr
             _read_s += _t_read
             if _st is not None:
@@ -3495,13 +3685,58 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         if _in_db:
             stats["mods_skipped"] += 1
             continue
+        if not retry_failed:
+            _failed = db.execute(
+                "SELECT 1 FROM failed_modules WHERE mod_sha=?",
+                (mod_sha,)).fetchone()
+            if _failed:
+                stats["failed_skipped"] += 1
+                continue
         _t = time.time()
         try:
-            song_name, samples = _parse_module(path)
+            if _expand_error is not None:
+                raise _expand_error
+            if _data is None:
+                # Memo hit for a module neither indexed nor
+                # recorded failed (or --retry-failed): read and
+                # expand now.  The expanded hash must match the
+                # memo; if it does not, the file changed under
+                # an unchanged size+mtime and the new hash wins.
+                _data, _inner_name = _read_expanded(path)
+                _sha = hashlib.sha256(_data).hexdigest()
+                if _sha != mod_sha:
+                    # Memo predates expanded hashing (raw file
+                    # hash) or the file changed under an unchanged
+                    # size+mtime.  Write the expanded hash back so
+                    # later scans skip at memo speed, and recheck
+                    # both tables under it before parsing.
+                    mod_sha = _sha
+                    if _st is not None:
+                        db.execute(
+                            "INSERT OR REPLACE INTO file_index "
+                            "VALUES (?,?,?,?)",
+                            (path, mod_sha, _st.st_size, _st.st_mtime))
+                        _commit_with_retry(db)
+                    if db.execute("SELECT 1 FROM mods WHERE mod_sha=?",
+                                  (mod_sha,)).fetchone():
+                        stats["mods_skipped"] += 1
+                        continue
+                    if not retry_failed and db.execute(
+                            "SELECT 1 FROM failed_modules "
+                            "WHERE mod_sha=?", (mod_sha,)).fetchone():
+                        stats["failed_skipped"] += 1
+                        continue
+            song_name, samples = _parse_module_bytes(_data, _inner_name)
         except Exception as e:  # noqa: BLE001 - report and move on
             _desc = _libmagic_desc(path)
             _extra = f" [file: {_desc}]" if _desc else ""
             print(f"  skip {path}: {e}{_extra}", file=sys.stderr)
+            db.execute(
+                "INSERT OR REPLACE INTO failed_modules "
+                "VALUES (?,?,?,?,strftime('%s','now'))",
+                (mod_sha, path, str(e), _desc))
+            _commit_with_retry(db)
+            stats["failed_new"] += 1
             continue
         _parse_s += time.time() - _t
         # Compute phase: no transaction open.  Collect the rows to
@@ -3599,6 +3834,8 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         # INSERTs, so the write lock is held for milliseconds.
         _db_execute("INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
                     (mod_sha, path, song_name))
+        _db_execute("DELETE FROM failed_modules WHERE mod_sha=?",
+                    (mod_sha,))
         stats["mods"] += 1
         for row in sample_rows:
             _db_execute(
@@ -3884,6 +4121,12 @@ def main(argv=None):
                     help="process at most N modules (0 = all): a bounded "
                          "run for timing tests — the walk cache still "
                          "records the full list")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="re-attempt modules recorded in failed_modules "
+                         "(unparseable on an earlier scan; skipped by "
+                         "default).  Use after a parser upgrade: rows "
+                         "that now parse are indexed and their failure "
+                         "record deleted")
     ap.add_argument("--no-group", action="store_true",
                     help="skip the near-duplicate grouping at the end: "
                          "grouping covers the whole DB, not just this "
@@ -3906,7 +4149,8 @@ def main(argv=None):
                          walk_cache=args.walk_cache,
                          refresh_walk=args.refresh_walk,
                          limit=args.limit,
-                         no_group=args.no_group)
+                         no_group=args.no_group,
+                         retry_failed=args.retry_failed)
     print(json.dumps(stats, indent=2))
     for gid, members in groups:
         if len(members) > 1:
