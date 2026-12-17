@@ -295,6 +295,82 @@ def parse_mod(path):
         return parse_mod_bytes(f.read(), path)
 
 
+def _mod_channels(magic):
+    """Channel count from a 31-sample MOD magic, or None."""
+    if magic in (b"M.K.", b"M!K!", b"FLT4", b"4CHN"):
+        return 4
+    if magic in (b"CD81", b"OKTA", b"FLT8", b"8CHN"):
+        return 8
+    if magic in (b"6CHN",):
+        return 6
+    # Generic FastTracker forms: "12CH", "16CH", "32CH", "2CHN"...
+    try:
+        text = magic.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if text.endswith("CH") and text[:2].isdigit():
+        return int(text[:2])
+    if text.endswith("CHN") and text[:1].isdigit():
+        return int(text[:1])
+    return None
+
+
+def mod_pattern_periods(raw):
+    """{slot: {period: plays}} from a MOD's patterns.
+
+    Slot is 0-based, matching occurrences.slot.  A play is a
+    pattern cell with a nonzero period, counted once per song
+    position that uses the pattern (a pattern repeated in the
+    order table counts repeatedly: it is played repeatedly).
+    A cell with a period but sample number 0 reuses the
+    channel's last sample, as ProTracker does; the last-sample
+    state carries across rows and song positions.  The period
+    is the intended-rate evidence: playback rate in Hz is
+    3546895 / period (PAL), so period 428 is the 8287 Hz
+    nominal rate, 678 is 0.63x, 190 is 2.25x.
+
+    Raises ValueError for bytes that are not a recognisable
+    MOD (31-sample magic unknown, or too short).
+    """
+    if len(raw) >= 1084 and raw[1080:1084] in MAGICS_31:
+        channels = _mod_channels(raw[1080:1084])
+        if channels is None:
+            raise ValueError("unknown MOD channel magic")
+        header_end, song_len_off, table_off = 1084, 950, 952
+    elif len(raw) >= 600:
+        # 15-sample SoundTracker: no magic, always 4 channels.
+        # Caller decides plausibility (name/extension); here we
+        # only require the header to fit.
+        channels = 4
+        header_end, song_len_off, table_off = 600, 470, 472
+    else:
+        raise ValueError("too short for a MOD header")
+    song_len = raw[song_len_off]
+    if song_len == 0 or song_len > 128:
+        raise ValueError(f"implausible MOD song length {song_len}")
+    order = raw[table_off:table_off + song_len]
+    pattern_size = 64 * channels * 4
+    counts = {}
+    last_sample = [0] * channels
+    for pat in order:
+        base = header_end + pat * pattern_size
+        if base + pattern_size > len(raw):
+            continue  # truncated pattern: skip, do not invent
+        for row in range(64):
+            for ch in range(channels):
+                cell = raw[base + (row * channels + ch) * 4:
+                           base + (row * channels + ch) * 4 + 4]
+                sample_no = (cell[0] & 0xF0) | (cell[2] >> 4)
+                period = ((cell[0] & 0x0F) << 8) | cell[1]
+                if sample_no:
+                    last_sample[ch] = sample_no
+                if period and last_sample[ch]:
+                    slot = last_sample[ch] - 1
+                    per = counts.setdefault(slot, {})
+                    per[period] = per.get(period, 0) + 1
+    return counts
+
+
 def parse_trackmod_bytes(data, name="module.xm"):
     """parse_trackmod from bytes, via a temp file (trackmod's
     load_module takes a path).  The suffix preserves the format
@@ -1416,6 +1492,18 @@ CREATE TABLE IF NOT EXISTS groups(
 CREATE TABLE IF NOT EXISTS failed_modules(
   mod_sha TEXT PRIMARY KEY, path TEXT, error TEXT, libmagic TEXT,
   first_seen REAL);
+-- Pattern-period aggregation (the `periods` command): how often
+-- each sample is played at each MOD period, summed over every
+-- module occurrence.  Playback rate = 3546895 / period Hz, so
+-- this is the intended-rate evidence for transcription-rate
+-- choice and VAD-peak validation.  period_modules records which
+-- modules have been aggregated, so the pass resumes and a
+-- re-run does not double-count.
+CREATE TABLE IF NOT EXISTS sample_periods(
+  sample_sha TEXT, period INT, plays INT,
+  PRIMARY KEY(sample_sha, period));
+CREATE TABLE IF NOT EXISTS period_modules(
+  mod_sha TEXT PRIMARY KEY, scanned_at REAL);
 """
 
 CLAP_PROMPTS = [
@@ -3571,6 +3659,103 @@ def main_backfill(argv):
     return 0
 
 
+# ---------------------------------------------------------------- periods
+
+def _periods(db, limit=0, force=False):
+    """Aggregate pattern periods for modules not yet aggregated.
+
+    MOD only: XM/S3M/IT note usage is a different encoding and
+    a later step.  Non-MOD modules are marked done with no rows
+    (their samples simply have no period evidence), so the pass
+    terminates and resumes cleanly.  Per-module commit.
+    Returns (done, skipped, non_mod).
+    """
+    if force:
+        db.execute("DELETE FROM sample_periods")
+        db.execute("DELETE FROM period_modules")
+        _commit_with_retry(db)
+    pending = db.execute(
+        "SELECT m.mod_sha, m.path FROM mods m "
+        "LEFT JOIN period_modules pm ON pm.mod_sha = m.mod_sha "
+        "WHERE pm.mod_sha IS NULL ORDER BY m.path").fetchall()
+    if limit:
+        pending = pending[:limit]
+    print(f"periods: {len(pending)} modules pending", flush=True)
+    done = skipped = non_mod = 0
+    for mod_sha, path in progress(
+            pending,
+            lambda p: f"[{p.i}/{p.total}] periods done={done} "
+                      f"skipped={skipped} non_mod={non_mod} "
+                      f"{p.percent:.0f}% {p.throughput:.1f}/s "
+                      f"ETA {p.eta_mmss}"):
+        try:
+            data, name = _read_expanded(path)
+            lower = name.lower()
+            is_mod_name = (lower.endswith((".mod", ".mdz"))
+                           or lower.startswith("mod."))
+            has_magic = (len(data) >= 1084
+                         and data[1080:1084] in MAGICS_31)
+            if not (has_magic or is_mod_name):
+                non_mod += 1
+                counts = {}
+            else:
+                counts = mod_pattern_periods(data)
+        except Exception as e:  # noqa: BLE001 - one bad module
+            print(f"  periods failed for {path}: {e}",
+                  file=sys.stderr)
+            skipped += 1
+            continue
+        slot_sha = dict(db.execute(
+            "SELECT slot, sample_sha FROM occurrences "
+            "WHERE mod_sha=?", (mod_sha,)).fetchall())
+        for slot, per in counts.items():
+            sha = slot_sha.get(slot)
+            if sha is None:
+                continue  # empty slot played: no sample row
+            for period, plays in per.items():
+                db.execute(
+                    "INSERT INTO sample_periods VALUES (?,?,?) "
+                    "ON CONFLICT(sample_sha, period) DO UPDATE "
+                    "SET plays = plays + excluded.plays",
+                    (sha, period, plays))
+        db.execute(
+            "INSERT OR IGNORE INTO period_modules VALUES "
+            "(?, strftime('%s','now'))", (mod_sha,))
+        _commit_with_retry(db)
+        done += 1
+    return done, skipped, non_mod
+
+
+def main_periods(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py periods",
+        description="Aggregate MOD pattern periods per sample "
+                    "into sample_periods: how often each sample "
+                    "is played at each period across all module "
+                    "occurrences.  Playback rate = 3546895 / "
+                    "period Hz (period 428 = 8287 Hz nominal, "
+                    "678 = 0.63x, 190 = 2.25x), so this is the "
+                    "intended-rate evidence for transcription "
+                    "and for validating VAD rate peaks.  MOD "
+                    "only; other formats are marked done with "
+                    "no rows.  Idempotent and resumable: modules "
+                    "already aggregated are skipped.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--limit", type=int, default=0,
+                    help="only process this many modules (0 = all pending)")
+    ap.add_argument("--force", action="store_true",
+                    help="clear sample_periods and re-aggregate all modules")
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    done, skipped, non_mod = _periods(
+        db, limit=args.limit, force=args.force)
+    db.close()
+    print(json.dumps({"kind": "periods", "done": done,
+                      "skipped": skipped, "non_mod": non_mod},
+                     indent=2))
+    return 0
+
+
 # ---------------------------------------------------------------- main scan
 
 def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
@@ -4178,6 +4363,8 @@ def main(argv=None):
         return main_regroup(argv[1:])
     if argv and argv[0] == "names":
         return main_names(argv[1:])
+    if argv and argv[0] == "periods":
+        return main_periods(argv[1:])
     if argv and argv[0] == "backfill":
         return main_backfill(argv[1:])
     if argv and argv[0] == "rate-sweep":

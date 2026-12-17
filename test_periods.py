@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Tests for MOD pattern-period aggregation."""
+import importlib.util
+import os
+import struct
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location(
+    "msdb", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "mod-sample-db.py"))
+msdb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(msdb)
+
+passed = failed = 0
+
+def check(name, cond):
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"ok   {name}")
+    else:
+        failed += 1
+        print(f"FAIL {name}")
+
+def make_mod(cells, order=(0,), sample_len=16):
+    """Minimal 31-sample 4-channel MOD. cells: {(pat,row,ch):
+    (sample_no, period)}; sample 1 has data, others empty."""
+    raw = bytearray(1084)
+    raw[0:8] = b"testmod\x00"
+    # sample 1 header at 20: name, length(words), finetune, vol,
+    # loop start, loop len
+    raw[20:26] = b"voice\x00"
+    struct.pack_into(">HBBHH", raw, 20 + 22,
+                     sample_len // 2, 0, 64, 0, 1)
+    raw[950] = len(order)
+    for i, pat in enumerate(order):
+        raw[952 + i] = pat
+    raw[1080:1084] = b"M.K."
+    n_pat = max(order) + 1
+    patterns = bytearray(n_pat * 1024)
+    for (pat, row, ch), (sample_no, period) in cells.items():
+        off = pat * 1024 + (row * 4 + ch) * 4
+        patterns[off] = (sample_no & 0xF0) | (period >> 8)
+        patterns[off + 1] = period & 0xFF
+        patterns[off + 2] = (sample_no & 0x0F) << 4
+    return bytes(raw) + bytes(patterns) + bytes(range(sample_len))
+
+# basic: sample 1 at period 678 twice, 428 once
+counts = msdb.mod_pattern_periods(make_mod({
+    (0, 0, 0): (1, 678), (0, 1, 0): (1, 678), (0, 2, 0): (1, 428)}))
+check("basic counts slot 0", counts == {0: {678: 2, 428: 1}})
+
+# sample 0 reuses channel's last sample
+counts = msdb.mod_pattern_periods(make_mod({
+    (0, 0, 0): (1, 678), (0, 1, 0): (0, 538)}))
+check("sample-0 reuse", counts == {0: {678: 1, 538: 1}})
+
+# repeated pattern in order counts repeatedly
+counts = msdb.mod_pattern_periods(make_mod(
+    {(0, 0, 0): (1, 678)}, order=(0, 0, 0)))
+check("order repeats weight plays", counts == {0: {678: 3}})
+
+# period 0 (instrument change) is not a play
+counts = msdb.mod_pattern_periods(make_mod({
+    (0, 0, 0): (1, 0), (0, 1, 0): (0, 678)}))
+check("period-0 not counted, sample remembered",
+      counts == {0: {678: 1}})
+
+# high sample numbers (17+: high nibble in byte 0)
+counts = msdb.mod_pattern_periods(make_mod({(0, 0, 0): (26, 190)}))
+check("sample 26 -> slot 25", counts == {25: {190: 1}})
+
+# end-to-end: scan + periods + idempotent re-run
+with tempfile.TemporaryDirectory() as td:
+    mod_path = os.path.join(td, "song.mod")
+    with open(mod_path, "wb") as f:
+        f.write(make_mod({(0, 0, 0): (1, 678), (0, 1, 0): (1, 678),
+                          (0, 2, 0): (1, 428)}))
+    db_path = os.path.join(td, "mods.db")
+    msdb.scan(td, db_path, os.path.join(td, "wav"),
+              write_audio=False)
+    db = msdb.connect_db(db_path)
+    done, skipped, non_mod = msdb._periods(db)
+    rows = db.execute(
+        "SELECT period, plays FROM sample_periods "
+        "ORDER BY period").fetchall()
+    check("e2e periods aggregated", rows == [(428, 1), (678, 2)])
+    done2, _, _ = msdb._periods(db)
+    rows2 = db.execute(
+        "SELECT period, plays FROM sample_periods "
+        "ORDER BY period").fetchall()
+    check("re-run idempotent, no double count",
+          done2 == 0 and rows2 == rows)
+    db.close()
+
+print(f"{passed}/{passed + failed} checks passed")
+sys.exit(1 if failed else 0)

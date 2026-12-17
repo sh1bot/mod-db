@@ -365,6 +365,34 @@ exactly one file, and `--min-files 1` lists them with their
 sources. In `--json` output each source is a `{"path", "song_name"}`
 object, and the summary carries `single_file_names`.
 
+## Pattern periods (intended-rate evidence)
+
+```
+python3 mod-sample-db.py periods --db mods.db
+```
+
+Aggregates MOD pattern data into `sample_periods`: how often each
+sample is played at each period, summed over all module
+occurrences (a pattern repeated in the order table counts
+repeatedly; a period cell with sample number 0 reuses the
+channel's last sample). Playback rate is 3546895 / period Hz, so
+period 428 is the 8287 Hz nominal rate, 678 is 0.63x and 190 is
+2.25x — this is the intended-rate evidence for choosing a
+transcription rate and for validating VAD rate peaks. MOD only;
+XM/S3M/IT modules are marked done with no rows. Idempotent and
+resumable (`period_modules` records aggregated modules);
+`--force` clears and re-aggregates. Example — long samples mostly
+played at low pitch (candidate low-rate speech):
+
+```sql
+SELECT o.sample_name, sp.period, sp.plays
+FROM sample_periods sp
+JOIN occurrences o ON o.sample_sha = sp.sample_sha
+JOIN samples s ON s.sha256 = sp.sample_sha
+WHERE sp.period >= 678 AND s.n_samples > 8000
+ORDER BY sp.plays DESC LIMIT 40;
+```
+
 ## Backfill
 
 The scan skips modules already in the DB, so when a new
