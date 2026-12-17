@@ -295,6 +295,33 @@ def parse_mod(path):
         return parse_mod_bytes(f.read(), path)
 
 
+def _sample_hashes(s):
+    """(sha256, reversed_sha256) for a parsed sample dict.
+
+    Forward hash is the existing exact-dedup hash: SHA-256 of
+    hash_bytes (16-bit quantised mono PCM) when present, else
+    the raw int8 bytes (MOD).  Reversed hash is the same hash
+    over the sample reversed in time, element-wise (int16
+    elements for hash_bytes, int8 for MOD) — so an exact
+    reversed copy of a sample hashes, forward, to the original
+    sample's reversed_sha256, and exact reverse-matches are a
+    join: a.reversed_sha256 = b.sha256.  Same cross-format
+    caveat as the forward hash: identical audio in MOD int8
+    and XM 16-bit encodings does not hash alike either way.
+    """
+    hash_bytes = s.get("hash_bytes")
+    if hash_bytes:
+        fwd = hashlib.sha256(hash_bytes).hexdigest()
+        rev = hashlib.sha256(
+            np.frombuffer(hash_bytes, dtype=np.int16)[::-1]
+            .tobytes()).hexdigest()
+    else:
+        raw = s["data"].astype(np.int8).tobytes()
+        fwd = hashlib.sha256(raw).hexdigest()
+        rev = hashlib.sha256(raw[::-1]).hexdigest()
+    return fwd, rev
+
+
 def _mod_channels(magic):
     """Channel count from a 31-sample MOD magic, or None."""
     if magic in (b"M.K.", b"M!K!", b"FLT4", b"4CHN"):
@@ -1492,7 +1519,10 @@ CREATE TABLE IF NOT EXISTS file_index(
 CREATE TABLE IF NOT EXISTS samples(
   sha256 TEXT PRIMARY KEY, fingerprint BLOB, waveform_fp BLOB,
   n_bytes INT, n_samples INT,
-  loop_start INT, loop_len INT, wav_path TEXT, rate INT);
+  loop_start INT, loop_len INT, wav_path TEXT, rate INT,
+  reversed_sha256 TEXT);
+CREATE INDEX IF NOT EXISTS samples_reversed_sha
+  ON samples(reversed_sha256);
 CREATE TABLE IF NOT EXISTS occurrences(
   id INTEGER PRIMARY KEY AUTOINCREMENT, sample_sha TEXT, mod_sha TEXT,
   slot INT, sample_name TEXT, volume INT,
@@ -1535,6 +1565,14 @@ CREATE TABLE IF NOT EXISTS sample_periods(
   PRIMARY KEY(sample_sha, period));
 CREATE TABLE IF NOT EXISTS period_modules(
   mod_sha TEXT PRIMARY KEY, scanned_at REAL);
+-- Reversed-fingerprint matches (the `reversed` command): pairs
+-- whose waveform fingerprints match when one is reversed in
+-- time, cosine >= threshold.  sha_a < sha_b; self-matches
+-- (time-symmetric samples) are not stored.  Rebuilt wholesale
+-- by each `reversed` run, like groups by regroup.
+CREATE TABLE IF NOT EXISTS reversed_pairs(
+  sha_a TEXT, sha_b TEXT, cosine REAL,
+  PRIMARY KEY(sha_a, sha_b));
 """
 
 CLAP_PROMPTS = [
@@ -1588,6 +1626,13 @@ def _migrate_schema(db):
     cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
     if cols and "rate" not in cols:
         db.execute("ALTER TABLE samples ADD COLUMN rate INT")
+        db.commit()
+    if cols and "reversed_sha256" not in cols:
+        db.execute(
+            "ALTER TABLE samples ADD COLUMN reversed_sha256 TEXT")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS samples_reversed_sha "
+            "ON samples(reversed_sha256)")
         db.commit()
     cols = [r[1] for r in db.execute("PRAGMA table_info(transcripts)")]
     for col, decl in (("vad", "INT"), ("temperature", "REAL"),
@@ -3327,6 +3372,131 @@ def group_samples(db, near_threshold=0.92):
     return group_of, groups
 
 
+def reversed_pairs(db, threshold=0.92):
+    """Find reversed-copy pairs by waveform fingerprint.
+
+    Compares each sample's fingerprint reversed in time
+    (fp[::-1]) against every sample's forward fingerprint;
+    pairs at cosine >= threshold are stored in reversed_pairs
+    (sha_a < sha_b, rebuilt wholesale).  Exact-hash reverse
+    matches (a.reversed_sha256 = b.sha256) are included even
+    if a fingerprint is missing/zero.  Self-matches are
+    counted (time-symmetric samples) but not stored.
+
+    Exact blocked comparison below 3,000 samples; above that,
+    the same 16-band x 12-bit LSH as grouping, cross-set:
+    forward and reversed fingerprints are hashed into the
+    same buckets and only bucket-mates are compared.
+    Returns (pairs, self_matches).
+    """
+    import time
+    from collections import defaultdict
+    rows = db.execute(
+        "SELECT sha256, waveform_fp, reversed_sha256 "
+        "FROM samples").fetchall()
+    shas = [r[0] for r in rows]
+    index = {sha: i for i, sha in enumerate(shas)}
+    mat = np.zeros((len(rows), 512), dtype=np.float32)
+    for i, (_, wfp, _) in enumerate(rows):
+        if wfp:
+            v = np.frombuffer(wfp, dtype=np.float32)
+            if len(v) == 512:
+                mat[i] = v
+    rev = mat[:, ::-1]
+    found = {}
+
+    def record(i, j, cosine):
+        if i == j:
+            return
+        a, b = sorted((shas[i], shas[j]))
+        if (a, b) not in found or cosine > found[(a, b)]:
+            found[(a, b)] = float(cosine)
+
+    n = len(rows)
+    t0 = time.time()
+    if n < 3000:
+        for start in range(0, n, 256):
+            sims = rev[start:start + 256] @ mat.T
+            ii, jj = np.where(sims >= threshold)
+            for a, b in zip(ii.tolist(), jj.tolist()):
+                record(start + a, b, sims[a, b])
+    else:
+        norms = np.linalg.norm(mat, axis=1)
+        live = np.flatnonzero(norms > 0)
+        rng = np.random.default_rng(20261206)
+        planes = rng.standard_normal((192, 512)).astype(np.float32)
+        signs_f = (mat[live] @ planes.T) > 0
+        signs_r = (rev[live] @ planes.T) > 0
+        pairs_checked = 0
+        for band in range(16):
+            def keys_of(signs):
+                bits = signs[:, band * 12:(band + 1) * 12]
+                packed = np.packbits(bits, axis=1)
+                return ((packed[:, 0].astype(np.int64) << 8)
+                        | packed[:, 1].astype(np.int64))
+            buckets_f = defaultdict(list)
+            for pos, k in enumerate(keys_of(signs_f)):
+                buckets_f[int(k)].append(live[pos])
+            buckets_r = defaultdict(list)
+            for pos, k in enumerate(keys_of(signs_r)):
+                buckets_r[int(k)].append(live[pos])
+            for k, r_members in buckets_r.items():
+                f_members = buckets_f.get(k)
+                if not f_members:
+                    continue
+                r_idx = np.array(r_members, dtype=int)
+                f_idx = np.array(f_members, dtype=int)
+                for st in range(0, len(r_idx), 2000):
+                    chunk = r_idx[st:st + 2000]
+                    sims = rev[chunk] @ mat[f_idx].T
+                    pairs_checked += int(sims.size)
+                    ii, jj = np.where(sims >= threshold)
+                    for a, b in zip(ii.tolist(), jj.tolist()):
+                        record(int(chunk[a]), int(f_idx[b]),
+                               sims[a, b])
+            print(f"\rReversed (LSH): band {band + 1}/16, "
+                  f"{pairs_checked} pairs checked, "
+                  f"{len(found)} pairs ({time.time() - t0:.1f}s)",
+                  end="", flush=True)
+        print()
+    # Exact-hash matches, including any with missing fingerprints.
+    for sha, _, reversed_sha in rows:
+        if reversed_sha and reversed_sha in index:
+            record(index[sha], index[reversed_sha], 1.0)
+    self_matches = int(np.sum(
+        np.einsum("ij,ij->i", rev, mat) >= threshold)) if n else 0
+    db.execute("DELETE FROM reversed_pairs")
+    for (a, b), cosine in sorted(found.items()):
+        db.execute("INSERT INTO reversed_pairs VALUES (?,?,?)",
+                   (a, b, cosine))
+    _commit_with_retry(db)
+    return found, self_matches
+
+
+def main_reversed(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py reversed",
+        description="Find reversed-copy sample pairs by waveform "
+                    "fingerprint (fp reversed vs forward, cosine "
+                    ">= threshold), plus exact reversed-hash "
+                    "matches, and store them in reversed_pairs.  "
+                    "Rebuilt wholesale each run, like regroup.  "
+                    "CPU-only, from stored fingerprints.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--threshold", type=float, default=0.92)
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    pairs, self_matches = reversed_pairs(db, args.threshold)
+    db.close()
+    print(json.dumps({"reversed_pairs": len(pairs),
+                      "time_symmetric_self_matches": self_matches},
+                     indent=2))
+    for (a, b), cosine in sorted(pairs.items(),
+                                 key=lambda kv: -kv[1])[:20]:
+        print(f"rev {a[:16]} <-> {b[:16]} cosine {cosine:.4f}")
+    return 0
+
+
 def main_regroup(argv):
     ap = argparse.ArgumentParser(
         prog="mod-sample-db.py regroup",
@@ -3555,6 +3725,56 @@ def _backfill_rate(db, sha, module_cache):
 # wrong value.  A sample is pending while its column is NULL;
 # --force recomputes it anyway.  The pass commits per sample
 # and is idempotent: a re-run with nothing pending does nothing.
+def _backfill_reversed_sha256(db, sha, module_cache):
+    """Reversed hash for one sample, from its first occurrence.
+
+    Re-parses the source module (module_cache shared with the
+    backfill pass) and hashes the slot's sample reversed in
+    time, exactly as the scan does for new samples.  Returns
+    None when the source is unavailable or the re-parsed
+    sample's forward hash does not match sha (parser or file
+    changed since scan), so a wrong reversed hash is never
+    stored.
+    """
+    occ = db.execute(
+        "SELECT o.slot, m.path FROM occurrences o "
+        "JOIN mods m ON m.mod_sha = o.mod_sha "
+        "WHERE o.sample_sha=? ORDER BY o.id LIMIT 1",
+        (sha,)).fetchone()
+    if not occ:
+        return None
+    slot, path = occ
+    samples = None
+    if module_cache is not None:
+        try:
+            st = os.stat(path)
+            entry = module_cache.get(path)
+            if (entry is not None and entry[0] == st.st_size
+                    and entry[1] == st.st_mtime_ns):
+                module_cache.move_to_end(path)
+                samples = entry[2]
+        except OSError:
+            pass
+    if samples is None:
+        try:
+            _, samples = _parse_module(path)
+        except Exception:  # noqa: BLE001 - source unreadable
+            return None
+        if module_cache is not None:
+            try:
+                st = os.stat(path)
+                module_cache[path] = (st.st_size, st.st_mtime_ns,
+                                      samples)
+                while len(module_cache) > 16:
+                    module_cache.popitem(last=False)
+            except OSError:
+                pass
+    if slot < 0 or slot >= len(samples):
+        return None
+    fwd, rev = _sample_hashes(samples[slot])
+    return rev if fwd == sha else None
+
+
 BACKFILL_ATTRS = {
     "rate": {
         "column": "rate",
@@ -3562,6 +3782,13 @@ BACKFILL_ATTRS = {
                        "occurrence's header rate; MOD falls back "
                        "to the 8287 Hz C-2 nominal rate)",
         "compute": _backfill_rate,
+    },
+    "reversed_sha256": {
+        "column": "reversed_sha256",
+        "description": "SHA-256 of the sample reversed in time "
+                       "(exact reverse-matches join on "
+                       "a.reversed_sha256 = b.sha256)",
+        "compute": _backfill_reversed_sha256,
     },
 }
 
@@ -4087,7 +4314,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 stats["empty_slots"] += 1
                 continue
             raw = s.get("hash_bytes") or s["data"].astype(np.int8).tobytes()
-            sha = hashlib.sha256(raw).hexdigest()
+            sha, reversed_sha = _sample_hashes(s)
             occ_rows.append((sha, mod_sha, slot, s["name"], s["volume"]))
             if sha in seen_shas:
                 continue
@@ -4112,7 +4339,8 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                 wav_path = None
             sample_rows.append(
                 (sha, fp.tobytes(), wfp.tobytes(), len(raw), len(audio),
-                 s["loop_start"], s["loop_len"], wav_path, rate))
+                 s["loop_start"], s["loop_len"], wav_path, rate,
+                 reversed_sha))
             stats["new_samples"] += 1
             stats["wav_bytes"] += (len(audio) * 2 + 44) if write_audio else 0
             if do_transcribe or do_classify:
@@ -4167,7 +4395,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         stats["mods"] += 1
         for row in sample_rows:
             _db_execute(
-                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?)", row)
+                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)", row)
         for row in occ_rows:
             _db_execute(
                 "INSERT OR IGNORE INTO occurrences VALUES (NULL,?,?,?,?,?)",
@@ -4394,6 +4622,8 @@ def main(argv=None):
         return main_regroup(argv[1:])
     if argv and argv[0] == "names":
         return main_names(argv[1:])
+    if argv and argv[0] == "reversed":
+        return main_reversed(argv[1:])
     if argv and argv[0] == "periods":
         return main_periods(argv[1:])
     if argv and argv[0] == "backfill":

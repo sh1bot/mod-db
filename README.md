@@ -393,6 +393,33 @@ WHERE sp.period >= 678 AND s.n_samples > 8000
 ORDER BY sp.plays DESC LIMIT 40;
 ```
 
+## Reversed samples (exact matches)
+
+Each sample also stores `reversed_sha256`: the same hash as
+`sha256`, computed over the sample reversed in time
+(element-wise for 16-bit samples). An exact reversed copy of a
+sample therefore joins directly:
+
+```sql
+SELECT a.sha256, b.sha256 FROM samples a
+JOIN samples b ON a.reversed_sha256 = b.sha256
+WHERE a.sha256 != b.sha256;
+```
+
+New scans fill it in; existing DBs get it from
+`backfill --attribute reversed_sha256` (re-parses each sample's
+first occurrence module; samples whose source moved or no
+longer hashes to the stored SHA are skipped, never guessed).
+Exactness is the point and the limit: a reversed copy that was
+also resampled, amplified or trimmed will not join.  For those,
+`reversed --db mods.db [--threshold 0.92]` compares each
+sample's waveform fingerprint reversed in time against all
+forward fingerprints (exact below 3,000 samples, cross-set LSH
+above, same bands as grouping), unions in the exact-hash
+matches, and rebuilds the `reversed_pairs(sha_a, sha_b, cosine)`
+table wholesale.  Time-symmetric self-matches are counted, not
+stored.  CPU-only, from stored fingerprints.
+
 ## Backfill
 
 The scan skips modules already in the DB, so when a new
