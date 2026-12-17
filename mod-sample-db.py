@@ -3045,6 +3045,68 @@ def _row_to_hit(row):
     return hit
 
 
+def _append_reversed_twins(db, hits):
+    """Insert each hit's reversed twin(s) after it, annotated.
+
+    A twin is an exact reversed-hash match
+    (a.reversed_sha256 = b.sha256, either direction) or a
+    reversed_pairs fingerprint match.  The twin is its own hit
+    with its own names/songs/transcript, plus reversed_of (the
+    hit it twins) and reversed_cosine (1.0 for exact-hash).
+    Twins already in hits are not duplicated.  On a DB where
+    neither backfill nor `reversed` has run, hits are unchanged.
+    """
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
+    have_pairs = "reversed_pairs" in tables
+    have_hash = "reversed_sha256" in cols
+    if not (have_pairs or have_hash):
+        return hits
+    present = {h["sha256"] for h in hits}
+    out = []
+    for hit in hits:
+        out.append(hit)
+        twins = {}
+        if have_pairs:
+            for a, b, cosine in db.execute(
+                    "SELECT sha_a, sha_b, cosine FROM reversed_pairs "
+                    "WHERE sha_a=? OR sha_b=?",
+                    (hit["sha256"], hit["sha256"])):
+                twin = b if a == hit["sha256"] else a
+                twins[twin] = cosine
+        if have_hash:
+            for (twin,) in db.execute(
+                    "SELECT sha256 FROM samples "
+                    "WHERE reversed_sha256=?", (hit["sha256"],)):
+                twins[twin] = 1.0
+            row = db.execute(
+                "SELECT reversed_sha256 FROM samples WHERE sha256=?",
+                (hit["sha256"],)).fetchone()
+            if row and row[0]:
+                exists = db.execute(
+                    "SELECT 1 FROM samples WHERE sha256=?",
+                    (row[0],)).fetchone()
+                if exists:
+                    twins[row[0]] = 1.0
+        for twin_sha, cosine in sorted(twins.items()):
+            if twin_sha in present or twin_sha == hit["sha256"]:
+                continue
+            row = db.execute(
+                f"SELECT {_SAMPLE_COLS} FROM samples s "
+                "LEFT JOIN transcripts t ON t.sample_sha = s.sha256 "
+                "LEFT JOIN groups g ON g.sample_sha = s.sha256 "
+                "WHERE s.sha256 = ?", (twin_sha,)).fetchone()
+            if row is None:
+                continue
+            twin_hit = _row_to_hit(row)
+            twin_hit["reversed_of"] = hit["sha256"]
+            twin_hit["reversed_cosine"] = round(cosine, 4)
+            out.append(twin_hit)
+            present.add(twin_sha)
+    return out
+
+
 def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
               mod=None, sha=None, group=None, speech_only=False,
               min_confidence=None, similar_sha=None, similar_wav=None,
@@ -3126,8 +3188,9 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
         "LEFT JOIN transcripts t ON t.sample_sha = s.sha256 "
         "LEFT JOIN groups g ON g.sample_sha = s.sha256 "
         f"WHERE {' AND '.join(where)} LIMIT ?", params + [limit]).fetchall()
+    hits = _append_reversed_twins(db, [_row_to_hit(r) for r in rows])
     db.close()
-    return [_row_to_hit(r) for r in rows]
+    return hits
 
 
 def print_hits(hits, as_json=False):
@@ -3142,6 +3205,9 @@ def print_hits(hits, as_json=False):
                f"uses={h['n_occurrences']}  names={h['names'] or '-'}"
         if h.get("similarity") is not None:
             line += f"  similarity={h['similarity']:.3f}"
+        if h.get("reversed_of"):
+            line += (f"  reversed_of={h['reversed_of'][:16]}"
+                     f" cosine={h['reversed_cosine']:.4f}")
         print(line)
         if h["songs"]:
             print(f"    in: {h['songs']}")

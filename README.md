@@ -418,7 +418,12 @@ forward fingerprints (exact below 3,000 samples, cross-set LSH
 above, same bands as grouping), unions in the exact-hash
 matches, and rebuilds the `reversed_pairs(sha_a, sha_b, cosine)`
 table wholesale.  Time-symmetric self-matches are counted, not
-stored.  CPU-only, from stored fingerprints.
+stored.  CPU-only, from stored fingerprints.  Search surfaces
+reversed twins: a hit with an exact-hash or fingerprint twin
+is followed by the twin as its own hit, annotated
+`reversed_of=<sha> cosine=<c>`, with its own names/songs/
+transcript; twins already matching directly are not
+duplicated, and `--similar-*` remains forward-only.
 
 ## Backfill
 

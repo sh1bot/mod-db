@@ -131,5 +131,35 @@ with tempfile.TemporaryDirectory() as td:
           "reversed_sha256" in cols)
     db.close()
 
+# search surfaces reversed twins as annotated hits
+with tempfile.TemporaryDirectory() as td:
+    with open(os.path.join(td, "song.mod"), "wb") as f:
+        f.write(make_mod([base, bytes(near_rev), other]))
+    db_path = os.path.join(td, "mods.db")
+    msdb.scan(td, db_path, os.path.join(td, "wav"), write_audio=False)
+    db = msdb.connect_db(db_path)
+    fwd_sha = hashlib.sha256(base).hexdigest()
+    db.execute("INSERT INTO transcripts VALUES "
+               "(?,?,?,?,?,NULL,0,0.0,5)",
+               (fwd_sha, "test", "en", "It began in Africa.", 0.9))
+    db.commit()
+    # before reversed/backfill data exists for the near pair:
+    # exact hash does not join it, no pairs yet -> one hit
+    hits = msdb.search_db(db_path, text="Africa")
+    check("no twin before reversed pass", len(hits) == 1)
+    msdb.reversed_pairs(db)
+    db.close()
+    hits = msdb.search_db(db_path, text="Africa")
+    check("twin appended after reversed pass", len(hits) == 2)
+    if len(hits) == 2:
+        check("twin annotated reversed_of",
+              hits[1].get("reversed_of") == fwd_sha
+              and hits[1].get("reversed_cosine", 0) > 0.98)
+    # direct match on both: no duplication
+    hits = msdb.search_db(db_path, name="s")
+    shas = [h["sha256"] for h in hits]
+    check("direct matches not duplicated",
+          len(shas) == len(set(shas)))
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
