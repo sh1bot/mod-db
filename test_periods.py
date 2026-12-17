@@ -39,11 +39,14 @@ def make_mod(cells, order=(0,), sample_len=16):
     raw[1080:1084] = b"M.K."
     n_pat = max(order) + 1
     patterns = bytearray(n_pat * 1024)
-    for (pat, row, ch), (sample_no, period) in cells.items():
+    for (pat, row, ch), cell in cells.items():
+        sample_no, period = cell[0], cell[1]
+        effect, param = (cell[2], cell[3]) if len(cell) > 2 else (0, 0)
         off = pat * 1024 + (row * 4 + ch) * 4
         patterns[off] = (sample_no & 0xF0) | (period >> 8)
         patterns[off + 1] = period & 0xFF
-        patterns[off + 2] = (sample_no & 0x0F) << 4
+        patterns[off + 2] = ((sample_no & 0x0F) << 4) | effect
+        patterns[off + 3] = param
     return bytes(raw) + bytes(patterns) + bytes(range(sample_len))
 
 # basic: sample 1 at period 678 twice, 428 once
@@ -70,6 +73,28 @@ check("period-0 not counted, sample remembered",
 # high sample numbers (17+: high nibble in byte 0)
 counts = msdb.mod_pattern_periods(make_mod({(0, 0, 0): (26, 190)}))
 check("sample 26 -> slot 25", counts == {25: {190: 1}})
+
+# D00 break at row 0 truncates the rest of the pattern
+counts = msdb.mod_pattern_periods(make_mod({
+    (0, 0, 0): (1, 678, 0x0D, 0x00), (0, 1, 0): (1, 428)},
+    order=(0, 0)))
+check("D00 truncates pattern rows", counts == {0: {678: 2}})
+
+# D16 break resumes next position at row 16 (BCD parameter)
+counts = msdb.mod_pattern_periods(make_mod({
+    (0, 0, 0): (1, 678, 0x0D, 0x16),
+    (1, 15, 0): (1, 428), (1, 16, 0): (1, 538)},
+    order=(0, 1)))
+check("D16 BCD row", counts == {0: {678: 1, 538: 1}})
+
+# Bxx jump skips positions; loop back terminates
+counts = msdb.mod_pattern_periods(make_mod({
+    (0, 0, 0): (1, 678, 0x0B, 0x02),
+    (1, 0, 0): (1, 428),
+    (2, 0, 0): (1, 538, 0x0B, 0x00)},
+    order=(0, 1, 2)))
+check("B jump skips, loop terminates",
+      counts == {0: {678: 1, 538: 1}})
 
 # end-to-end: scan + periods + idempotent re-run
 with tempfile.TemporaryDirectory() as td:
