@@ -1521,8 +1521,10 @@ CREATE TABLE IF NOT EXISTS samples(
   n_bytes INT, n_samples INT,
   loop_start INT, loop_len INT, wav_path TEXT, rate INT,
   reversed_sha256 TEXT);
-CREATE INDEX IF NOT EXISTS samples_reversed_sha
-  ON samples(reversed_sha256);
+-- The index on reversed_sha256 is created in _migrate_schema,
+-- not here: on a pre-existing DB this SCHEMA runs before the
+-- column is added, and indexing a missing column would fail
+-- the whole connect.
 CREATE TABLE IF NOT EXISTS occurrences(
   id INTEGER PRIMARY KEY AUTOINCREMENT, sample_sha TEXT, mod_sha TEXT,
   slot INT, sample_name TEXT, volume INT,
@@ -1630,6 +1632,8 @@ def _migrate_schema(db):
     if cols and "reversed_sha256" not in cols:
         db.execute(
             "ALTER TABLE samples ADD COLUMN reversed_sha256 TEXT")
+        db.commit()
+    if cols:
         db.execute(
             "CREATE INDEX IF NOT EXISTS samples_reversed_sha "
             "ON samples(reversed_sha256)")

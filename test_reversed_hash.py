@@ -111,5 +111,25 @@ with tempfile.TemporaryDirectory() as td:
               list(pairs.values())[0] > 0.98)
     db.close()
 
+# migration: pre-existing DB without the column must connect
+# (index creation must not run before the column exists)
+import sqlite3
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "old.db")
+    db = sqlite3.connect(path)
+    db.execute(
+        "CREATE TABLE samples(sha256 TEXT PRIMARY KEY, "
+        "fingerprint BLOB, waveform_fp BLOB, n_bytes INT, "
+        "n_samples INT, loop_start INT, loop_len INT, "
+        "wav_path TEXT, rate INT)")
+    db.execute("INSERT INTO samples VALUES "
+               "('abc',NULL,NULL,1,1,0,0,NULL,8287)")
+    db.commit(); db.close()
+    db = msdb.connect_db(path)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
+    check("old DB migrates reversed_sha256 column",
+          "reversed_sha256" in cols)
+    db.close()
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
