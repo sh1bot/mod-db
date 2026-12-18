@@ -187,8 +187,45 @@ FPRINT_RATE = 8000             # fingerprint resampling target, Hz
 FPRINT_FRAMES = 64             # time-normalised frame count
 FPRINT_BANDS = 16              # log-spaced spectral bands
 
-MAGICS_31 = {b"M.K.", b"M!K!", b"FLT4", b"4CHN", b"6CHN", b"8CHN",
-             b"CD81", b"OKTA", b"8CHN", b"FLT8"}
+def _mod_magic_channels(magic):
+    """Channel count from a 31-sample MOD magic, or None.
+
+    One helper for every magic check (scan, periods, expand
+    short-circuit) so the accepted set cannot drift between
+    them.  Covers the documented signatures: ProTracker
+    M.K./M!K!/M&K!/N.T., Startrekker FLT4/FLT8 (8-channel
+    patterns stored as two 4-channel halves), FastTracker
+    xCHN/xxCH/xxCN, Octalyser CD81/CD61, OKTA/OCTA, EXO4/EXO8,
+    TDZ1-9, and FA04-FA08 (patterns start at 1088, not 1084;
+    see _mod_header_end).
+    """
+    fixed = {b"M.K.": 4, b"M!K!": 4, b"M&K!": 4, b"N.T.": 4,
+             b"FLT4": 4, b"EXO4": 4, b"FA04": 4,
+             b"6CHN": 6, b"CD61": 6, b"FA06": 6,
+             b"8CHN": 8, b"CD81": 8, b"OKTA": 8, b"OCTA": 8,
+             b"FLT8": 8, b"EXO8": 8, b"FA08": 8}
+    if magic in fixed:
+        return fixed[magic]
+    try:
+        text = magic.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if text[:3] == "TDZ" and text[3].isdigit():
+        return int(text[3])
+    if text[:2] == "FA" and text[2:].isdigit():
+        return int(text[2:])
+    if text.endswith("CH") and text[:2].isdigit():
+        return int(text[:2])
+    if text.endswith("CN") and text[:2].isdigit():
+        return int(text[:2])
+    if text.endswith("CHN") and text[:1].isdigit():
+        return int(text[:1])
+    return None
+
+
+def _mod_header_end(magic):
+    """Pattern data offset for a 31-sample MOD magic."""
+    return 1088 if magic[:2] == b"FA" else 1084
 
 # The tracker formats the walk collects.  .mod/.xm/.s3m/.it are
 # the core formats; the rest are read through libxmp only
@@ -292,8 +329,10 @@ def parse_mod_bytes(raw, label="<bytes>"):
     if len(raw) < 1084:
         raise ValueError(f"{label}: too short for a MOD header ({len(raw)} bytes)")
     magic = raw[1080:1084]
-    if magic in MAGICS_31:
-        n_samples, header_end = 31, 1084
+    channels = _mod_magic_channels(magic)
+    if channels:
+        n_samples = 31
+        header_end = _mod_header_end(magic)
     elif _looks_like_15_sample_mod(raw):
         # 15-sample SoundTracker format: no magic, 600-byte
         # header, structurally validated so renamed non-MODs
@@ -320,9 +359,12 @@ def parse_mod_bytes(raw, label="<bytes>"):
         })
     if n_samples == 31:
         song_len = raw[950]
-        # pattern table at 952..1079, patterns follow the header
+        # pattern table at 952..1079, patterns follow the header;
+        # pattern size scales with channel count (64 rows x
+        # channels x 4 bytes) -- assuming 1024 extracted
+        # pattern-area bytes as samples for 6/8-channel MODs.
         n_patterns = max(raw[952:952 + 128]) + 1 if song_len else 0
-        data_off = header_end + n_patterns * 1024
+        data_off = header_end + n_patterns * 64 * channels * 4
     else:
         song_len = raw[470]
         n_patterns = max(raw[472:472 + 128]) + 1 if song_len else 0
@@ -371,26 +413,6 @@ def _sample_hashes(s):
     return fwd, rev
 
 
-def _mod_channels(magic):
-    """Channel count from a 31-sample MOD magic, or None."""
-    if magic in (b"M.K.", b"M!K!", b"FLT4", b"4CHN"):
-        return 4
-    if magic in (b"CD81", b"OKTA", b"FLT8", b"8CHN"):
-        return 8
-    if magic in (b"6CHN",):
-        return 6
-    # Generic FastTracker forms: "12CH", "16CH", "32CH", "2CHN"...
-    try:
-        text = magic.decode("ascii")
-    except UnicodeDecodeError:
-        return None
-    if text.endswith("CH") and text[:2].isdigit():
-        return int(text[:2])
-    if text.endswith("CHN") and text[:1].isdigit():
-        return int(text[:1])
-    return None
-
-
 def mod_pattern_periods(raw):
     """{slot: {period: plays}} from a MOD's patterns.
 
@@ -410,11 +432,11 @@ def mod_pattern_periods(raw):
     Raises ValueError for bytes that are not a recognisable
     MOD (31-sample magic unknown, or too short).
     """
-    if len(raw) >= 1084 and raw[1080:1084] in MAGICS_31:
-        channels = _mod_channels(raw[1080:1084])
-        if channels is None:
-            raise ValueError("unknown MOD channel magic")
-        header_end, song_len_off, table_off = 1084, 950, 952
+    magic = raw[1080:1084] if len(raw) >= 1084 else b""
+    channels = _mod_magic_channels(magic)
+    if channels:
+        header_end = _mod_header_end(magic)
+        song_len_off, table_off = 950, 952
     elif _looks_like_15_sample_mod(raw):
         # 15-sample SoundTracker: no magic, always 4 channels,
         # structurally validated (see _looks_like_15_sample_mod)
@@ -457,8 +479,15 @@ def mod_pattern_periods(raw):
             break  # truncated pattern: stop, do not invent
         jump = break_row = None
         for ch in range(channels):
-            cell = raw[base + (row * channels + ch) * 4:
-                       base + (row * channels + ch) * 4 + 4]
+            if magic in (b"FLT8", b"EXO8"):
+                # Two 4-channel pattern halves stored
+                # sequentially: channels 0-3 in the first
+                # 1024 bytes, 4-7 in the second.
+                cell_off = (base + (ch // 4) * 1024
+                            + (row * 4 + ch % 4) * 4)
+            else:
+                cell_off = base + (row * channels + ch) * 4
+            cell = raw[cell_off:cell_off + 4]
             sample_no = (cell[0] & 0xF0) | (cell[2] >> 4)
             period = ((cell[0] & 0x0F) << 8) | cell[1]
             if sample_no:
@@ -1140,7 +1169,7 @@ def _expand(data, name):
     short-circuits: the song title could otherwise alias a
     compression magic."""
     for _ in range(4):
-        if len(data) >= 1084 and data[1080:1084] in MAGICS_31:
+        if len(data) >= 1084 and _mod_magic_channels(data[1080:1084]):
             break
         step = _decompress_once(data, name)
         if step is None:
@@ -4164,7 +4193,7 @@ def _periods(db, limit=0, force=False):
             is_mod_name = (lower.endswith((".mod", ".mdz"))
                            or lower.startswith("mod."))
             has_magic = (len(data) >= 1084
-                         and data[1080:1084] in MAGICS_31)
+                         and _mod_magic_channels(data[1080:1084]))
             if not (has_magic or is_mod_name):
                 non_mod += 1
                 counts = {}

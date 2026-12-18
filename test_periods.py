@@ -149,5 +149,46 @@ raw15[602] = 0x10
 check("15-sample MOD accepted",
       msdb.mod_pattern_periods(bytes(raw15)) == {0: {678: 1}})
 
+# magic families: sample bytes and period counts
+def make_magic_mod(magic, channels, header_end=1084):
+    pat_size = 64 * channels * 4
+    raw = bytearray(header_end + pat_size + 16)
+    raw[0:4] = b"test"
+    struct.pack_into(">HBBHH", raw, 20 + 22, 8, 0, 64, 0, 1)
+    raw[950] = 1
+    raw[1080:1084] = magic
+    # cell row0 ch0 sample1 period678; FLT8/EXO8 second half
+    # channel 4 also plays sample1 period428
+    def put(off, period):
+        raw[off] = period >> 8
+        raw[off + 1] = period & 0xFF
+        raw[off + 2] = 0x10
+    put(header_end, 678)
+    if magic in (b"FLT8", b"EXO8"):
+        put(header_end + 1024, 428)
+    raw[header_end + pat_size:header_end + pat_size + 16] = \
+        bytes(range(16))
+    return bytes(raw)
+
+for magic, ch in [(b"M.K.", 4), (b"6CHN", 6), (b"8CHN", 8),
+                  (b"16CH", 16), (b"12CN", 12), (b"TDZ3", 3),
+                  (b"N.T.", 4), (b"M&K!", 4), (b"EXO4", 4),
+                  (b"CD61", 6), (b"OCTA", 8)]:
+    data = make_magic_mod(magic, ch)
+    _name, samples = msdb.parse_mod_bytes(data)
+    check(f"{magic} sample bytes",
+          list(samples[0]["data"].astype(int)) == list(range(16)))
+    check(f"{magic} periods",
+          msdb.mod_pattern_periods(data) == {0: {678: 1}})
+for magic in (b"FLT8", b"EXO8"):
+    data = make_magic_mod(magic, 8)
+    check(f"{magic} two-halves periods",
+          msdb.mod_pattern_periods(data) == {0: {678: 1, 428: 1}})
+data = make_magic_mod(b"FA08", 8, header_end=1088)
+_name, samples = msdb.parse_mod_bytes(data)
+check("FA08 sample bytes at 1088 header",
+      list(samples[0]["data"].astype(int)) == list(range(16)))
+check("FA08 periods", msdb.mod_pattern_periods(data) == {0: {678: 1}})
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
