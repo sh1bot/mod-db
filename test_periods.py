@@ -119,5 +119,14 @@ with tempfile.TemporaryDirectory() as td:
           done2 == 0 and rows2 == rows)
     db.close()
 
+# implausible song lengths clamp / yield no plays, not errors
+raw = bytearray(make_mod({(0, 0, 0): (1, 678)}))
+raw[950] = 254
+check("song_len 254 clamps to order table",
+      msdb.mod_pattern_periods(bytes(raw)) == {0: {678: 128}})
+raw[950] = 0
+check("song_len 0 yields no plays",
+      msdb.mod_pattern_periods(bytes(raw)) == {})
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)

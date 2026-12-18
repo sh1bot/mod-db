@@ -375,8 +375,12 @@ def mod_pattern_periods(raw):
     else:
         raise ValueError("too short for a MOD header")
     song_len = raw[song_len_off]
-    if song_len == 0 or song_len > 128:
-        raise ValueError(f"implausible MOD song length {song_len}")
+    # Order table is physically 128 bytes; song_len > 128 is
+    # garbage or a tracker extension -- clamp to the entries
+    # that exist.  song_len 0 means no plays.  Either way the
+    # module aggregates (possibly empty) and is marked done,
+    # rather than failing and being retried every run.
+    song_len = min(song_len, 128)
     order = raw[table_off:table_off + song_len]
     pattern_size = 64 * channels * 4
     counts = {}
