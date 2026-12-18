@@ -24,34 +24,54 @@ spec.loader.exec_module(msdb)
 
 
 def candidates(db, limit, min_dur, max_dur):
+    """Selected candidates, sorted for extraction locality.
+
+    Selection is deterministic (SHA order, duration filter and
+    LIMIT in SQL so the prelude does not scale with the whole
+    period table); execution order is then by first-occurrence
+    module path so the parsed-module cache actually hits.
+    """
     rows = db.execute(
         """
-        SELECT s.sha256, s.n_samples,
-               (SELECT period FROM sample_periods sp
-                WHERE sp.sample_sha = s.sha256
-                ORDER BY plays DESC, period LIMIT 1) AS period,
-               (SELECT SUM(plays) FROM sample_periods sp
-                WHERE sp.sample_sha = s.sha256) AS plays,
-               t.text,
-               (SELECT group_concat(DISTINCT o.sample_name)
-                FROM occurrences o
-                WHERE o.sample_sha = s.sha256) AS names
+        SELECT s.sha256, s.n_samples, d.period, d.plays
         FROM samples s
-        LEFT JOIN transcripts t ON t.sample_sha = s.sha256
-        WHERE EXISTS (SELECT 1 FROM sample_periods sp
-                      WHERE sp.sample_sha = s.sha256)
+        JOIN (SELECT sp.sample_sha,
+                     (SELECT period FROM sample_periods sp2
+                      WHERE sp2.sample_sha = sp.sample_sha
+                      ORDER BY plays DESC, period LIMIT 1) AS period,
+                     SUM(sp.plays) AS plays
+              FROM sample_periods sp
+              GROUP BY sp.sample_sha) d
+          ON d.sample_sha = s.sha256
+        WHERE s.n_samples * d.period BETWEEN ? AND ?
         ORDER BY s.sha256
-        """).fetchall()
+        LIMIT ?
+        """, (min_dur * 3546895, max_dur * 3546895,
+              limit if limit else -1)).fetchall()
     out = []
-    for sha, n, period, plays, text, names in rows:
-        dur = n * period / 3546895
-        if min_dur <= dur <= max_dur:
-            out.append({"sha256": sha, "period": period,
-                        "plays": plays, "duration_s": round(dur, 3),
-                        "factor": round(428 / period, 4),
-                        "transcript": text, "names": names})
-        if limit and len(out) >= limit:
-            break
+    for sha, n, period, plays in rows:
+        text_row = db.execute(
+            "SELECT text FROM transcripts WHERE sample_sha=?",
+            (sha,)).fetchone()
+        names_row = db.execute(
+            "SELECT group_concat(DISTINCT sample_name) "
+            "FROM occurrences WHERE sample_sha=?",
+            (sha,)).fetchone()
+        path_row = db.execute(
+            "SELECT m.path FROM occurrences o "
+            "JOIN mods m ON m.mod_sha = o.mod_sha "
+            "WHERE o.sample_sha=? ORDER BY o.id LIMIT 1",
+            (sha,)).fetchone()
+        out.append({"sha256": sha, "period": period,
+                    "plays": plays,
+                    "duration_s": round(n * period / 3546895, 3),
+                    "factor": round(428 / period, 4),
+                    "transcript": text_row[0] if text_row else None,
+                    "names": names_row[0] if names_row else None,
+                    "_path": path_row[0] if path_row else ""})
+    out.sort(key=lambda c: (c["_path"] or "", c["sha256"]))
+    for cand in out:
+        del cand["_path"]
     return out
 
 
