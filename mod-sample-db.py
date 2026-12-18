@@ -241,6 +241,48 @@ def _is_module_name(name):
 
 # ---------------------------------------------------------------- MOD parsing
 
+def _looks_like_15_sample_mod(raw):
+    """Structural plausibility for magic-less 15-sample MODs.
+
+    Without magic, a renamed XM/S3M/IT or a 31-sample MOD with
+    unlisted magic would otherwise be pattern-walked at the
+    15-sample offsets, aggregating garbage periods whenever
+    byte 470 happened to be <= 128 (~50% for arbitrary data).
+    Checks: song length 1..128, restart byte <= 127, every
+    sample header sane (volume <= 64, finetune <= 15), order
+    table pattern numbers fit the file size, and pattern cell
+    periods are mostly in the Amiga range.
+    """
+    if len(raw) < 600:
+        return False
+    song_len = raw[470]
+    if song_len == 0 or song_len > 128 or raw[471] > 127:
+        return False
+    sample_bytes = 0
+    for i in range(15):
+        entry = raw[20 + i * 30:20 + (i + 1) * 30]
+        length, finetune, volume = struct.unpack(
+            ">HBB", entry[22:26])
+        if volume > 64 or finetune > 15:
+            return False
+        sample_bytes += length * 2
+    order = raw[472:472 + song_len]
+    n_patterns = max(order) + 1 if order else 0
+    if 600 + n_patterns * 1024 + sample_bytes > len(raw) + 1024:
+        return False
+    # Pattern cells: period 0 or 113..856 (Amiga range, with
+    # some slack).  Garbage data rarely satisfies this.
+    cells = ok = 0
+    for pat in set(order):
+        base = 600 + pat * 1024
+        for off in range(base, min(base + 1024, len(raw) - 3), 4):
+            period = ((raw[off] & 0x0F) << 8) | raw[off + 1]
+            cells += 1
+            if period == 0 or 100 <= period <= 900:
+                ok += 1
+    return cells > 0 and ok / cells >= 0.95
+
+
 def parse_mod_bytes(raw, label="<bytes>"):
     """Return (song_name, [sample, ...]) for ProTracker MOD bytes.
 
@@ -252,9 +294,16 @@ def parse_mod_bytes(raw, label="<bytes>"):
     magic = raw[1080:1084]
     if magic in MAGICS_31:
         n_samples, header_end = 31, 1084
-    else:
-        # 15-sample SoundTracker format: no magic, 600-byte header.
+    elif _looks_like_15_sample_mod(raw):
+        # 15-sample SoundTracker format: no magic, 600-byte
+        # header, structurally validated so renamed non-MODs
+        # fall through to libxmp/trackmod instead of being
+        # sliced at MOD offsets.
         n_samples, header_end = 15, 600
+    else:
+        raise ValueError(
+            f"{label}: not a recognisable MOD "
+            f"(magic {magic!r}, not plausible 15-sample)")
     song_name = raw[0:20].decode("latin-1").rstrip("\x00 ").strip()
     samples = []
     off = 20
@@ -366,14 +415,16 @@ def mod_pattern_periods(raw):
         if channels is None:
             raise ValueError("unknown MOD channel magic")
         header_end, song_len_off, table_off = 1084, 950, 952
-    elif len(raw) >= 600:
-        # 15-sample SoundTracker: no magic, always 4 channels.
-        # Caller decides plausibility (name/extension); here we
-        # only require the header to fit.
+    elif _looks_like_15_sample_mod(raw):
+        # 15-sample SoundTracker: no magic, always 4 channels,
+        # structurally validated (see _looks_like_15_sample_mod)
+        # so renamed non-MODs are not walked at these offsets.
         channels = 4
         header_end, song_len_off, table_off = 600, 470, 472
     else:
-        raise ValueError("too short for a MOD header")
+        raise ValueError("not a recognisable MOD "
+                         "(no known magic, not plausible "
+                         "15-sample)")
     song_len = raw[song_len_off]
     # Order table is physically 128 bytes; song_len > 128 is
     # garbage or a tracker extension -- clamp to the entries
@@ -4118,7 +4169,15 @@ def _periods(db, limit=0, force=False):
                 non_mod += 1
                 counts = {}
             else:
-                counts = mod_pattern_periods(data)
+                try:
+                    counts = mod_pattern_periods(data)
+                except ValueError:
+                    # Named like a MOD but not recognisable as
+                    # one (renamed XM/S3M/IT, unlisted magic):
+                    # mark done with no counts rather than
+                    # aggregating garbage or retrying forever.
+                    non_mod += 1
+                    counts = {}
         except Exception as e:  # noqa: BLE001 - one bad module
             print(f"  periods failed for {path}: {e}",
                   file=sys.stderr)

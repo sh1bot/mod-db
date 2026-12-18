@@ -128,5 +128,26 @@ raw[950] = 0
 check("song_len 0 yields no plays",
       msdb.mod_pattern_periods(bytes(raw)) == {})
 
+# renamed non-MOD rejected, not walked at 15-sample offsets
+xm = bytearray(b"Extended Module: fake" + bytes(2000))
+try:
+    msdb.mod_pattern_periods(bytes(xm))
+    check("renamed XM rejected", False)
+except ValueError:
+    check("renamed XM rejected", True)
+
+# genuine 15-sample MOD accepted
+raw15 = bytearray(600 + 1024 + 16)
+raw15[0:4] = b"test"
+struct.pack_into(">HBBHH", raw15, 20 + 22, 8, 0, 64, 0, 1)
+raw15[470] = 1
+raw15[472] = 0
+# pattern cell row0 ch0: sample 1 period 678
+raw15[600] = (678 >> 8)
+raw15[601] = 678 & 0xFF
+raw15[602] = 0x10
+check("15-sample MOD accepted",
+      msdb.mod_pattern_periods(bytes(raw15)) == {0: {678: 1}})
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
