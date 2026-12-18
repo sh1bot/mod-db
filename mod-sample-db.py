@@ -1847,6 +1847,15 @@ def transcribe_audio(audio, rate, model_name="large-v3-turbo",
 
 
 PANNS_MODEL_NAME = "panns/cnn14-16k"
+PANNS_DOMINANT_MODEL_NAME = "panns/cnn14-16k@dominant"
+# AudioSet speech-family labels stored explicitly (regardless of
+# top-5 rank) by the dominant-rate pass, so nominal->dominant
+# speech-score deltas are not censored by top-5 truncation.
+PANNS_SPEECH_LABELS = ("Speech", "Male speech, man speaking",
+                       "Female speech, woman speaking",
+                       "Child speech, kid speaking",
+                       "Conversation", "Narration, monologue",
+                       "Whispering")
 CLAP_MODEL_NAME = "laion/clap-htsat-unfused"
 _PANNS_MODEL = None    # (model, labels, device)
 
@@ -1983,7 +1992,7 @@ def _get_panns():
     return _PANNS_MODEL
 
 
-def _classify_panns_float(x, sr):
+def _classify_panns_float(x, sr, include_speech=False):
     """PANNs CNN14 labels for float32 [-1, 1] mono audio at sr.
 
     Returns [(label, score)] top 5, or None when the packages
@@ -2006,7 +2015,14 @@ def _classify_panns_float(x, sr):
         out = model(torch.from_numpy(audio[None, :]).to(device), None)
     probs = out["clipwise_output"].cpu().numpy()[0]
     top = np.argsort(probs)[::-1][:5]
-    return [(labels[i], float(probs[i])) for i in top]
+    result = [(labels[i], float(probs[i])) for i in top]
+    if include_speech:
+        have = {label for label, _ in result}
+        for label in PANNS_SPEECH_LABELS:
+            if label not in have and label in labels:
+                i = labels.index(label)
+                result.append((label, float(probs[i])))
+    return result
 
 
 def _classify_panns(wav_path):
@@ -2092,7 +2108,8 @@ def _classify_clap(wav_path, prompts=CLAP_PROMPTS):
                                 sr, prompts)
 
 
-def classify_audio(audio, rate, backend="panns"):
+def classify_audio(audio, rate, backend="panns",
+                   include_speech=False):
     """Audio labels for in-memory audio (int8 scale) at its rate.
 
     The in-memory path the AI pass and the scan use: no temp
@@ -2102,7 +2119,8 @@ def classify_audio(audio, rate, backend="panns"):
     x = _to_unit_float(audio)
     if backend == "clap":
         return _classify_clap_float(x, rate)
-    return _classify_panns_float(x, rate)
+    return _classify_panns_float(x, rate,
+                                 include_speech=include_speech)
 
 
 def classify_file(wav_path, backend="panns"):
@@ -2192,7 +2210,8 @@ def _extract_sample_audio(db, sample_sha, module_cache=None):
     return audio, int(s.get("rate") or NOMINAL_RATE)
 
 
-def _pending_shas(db, kind, force=False, label_model=None):
+def _pending_shas(db, kind, force=False, label_model=None,
+                  dominant_rate=False):
     """(SHA, needs transcript, needs labels, module path, slot,
     sample name) still missing a result, ordered by source module.
     Path/slot/name are the first occurrence's, for progress and
@@ -2218,18 +2237,32 @@ def _pending_shas(db, kind, force=False, label_model=None):
     the pass is still deterministic.
     """
     if kind == "transcribe":
-        cols = "s.sha256, 1 AS need_t, 0 AS need_c, m.path, o.slot, o.sample_name"
+        cols = ("s.sha256, 1 AS need_t, 0 AS need_c, m.path, "
+                "o.slot, o.sample_name, NULL")
         where = ("s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
                  if not force else "1")
         params = ()
     elif kind == "classify":
-        cols = "s.sha256, 0 AS need_t, 1 AS need_c, m.path, o.slot, o.sample_name"
+        # Dominant-rate classify: only samples with period data
+        # are pending (others would be classified at nominal
+        # rate under the dominant name), and the dominant
+        # period rides along for the per-sample rate.
+        dom = ("(SELECT period FROM sample_periods sp "
+               "WHERE sp.sample_sha = s.sha256 "
+               "ORDER BY plays DESC, period LIMIT 1)")
+        cols = ("s.sha256, 0 AS need_t, 1 AS need_c, m.path, "
+                "o.slot, o.sample_name, "
+                + (dom if dominant_rate else "NULL"))
         where = ("s.sha256 NOT IN (SELECT sample_sha FROM labels "
                  "WHERE model=?)" if not force else "1")
         params = (label_model,) if not force else ()
+        if dominant_rate:
+            where += (" AND EXISTS (SELECT 1 FROM sample_periods "
+                      "sp2 WHERE sp2.sample_sha = s.sha256)")
     else:  # "both": missing either stage
         if force:
-            cols = "s.sha256, 1 AS need_t, 1 AS need_c, m.path, o.slot, o.sample_name"
+            cols = ("s.sha256, 1 AS need_t, 1 AS need_c, m.path, "
+                    "o.slot, o.sample_name, NULL")
             where = "1"
             params = ()
         else:
@@ -2238,12 +2271,12 @@ def _pending_shas(db, kind, force=False, label_model=None):
                     " AS need_t, "
                     "(s.sha256 NOT IN (SELECT sample_sha FROM labels "
                     "WHERE model=?)) AS need_c, "
-                    "m.path, o.slot, o.sample_name")
+                    "m.path, o.slot, o.sample_name, NULL")
             where = ("(s.sha256 NOT IN (SELECT sample_sha FROM transcripts)"
                      " OR s.sha256 NOT IN (SELECT sample_sha FROM labels "
                      "WHERE model=?))")
             params = (label_model, label_model)
-    return [(r[0], bool(r[1]), bool(r[2]), r[3], r[4], r[5])
+    return [(r[0], bool(r[1]), bool(r[2]), r[3], r[4], r[5], r[6])
             for r in db.execute(
         f"SELECT {cols} FROM samples s "
         "LEFT JOIN (SELECT sample_sha, MIN(id) AS fid FROM occurrences "
@@ -2323,7 +2356,7 @@ def _write_with_lock_retry(conn, kind, sha, payload, label_model,
 
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
              classify_backend="panns", beam_size=5, vad_filter=False,
-             temperature=None):
+             temperature=None, dominant_rate=False):
     """Run one AI stage — or both at once — over samples already
     in the DB.
 
@@ -2413,11 +2446,14 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
 
     if kind == "transcribe":
         label_model = None
+    elif dominant_rate:
+        label_model = PANNS_DOMINANT_MODEL_NAME
     else:
         label_model = (CLAP_MODEL_NAME if classify_backend == "clap"
                        else PANNS_MODEL_NAME)
     pending = _pending_shas(db, kind, force=force,
-                            label_model=label_model)
+                            label_model=label_model,
+                            dominant_rate=dominant_rate)
     if limit:
         pending = pending[:limit]
     shas = [p[0] for p in pending]
@@ -2661,7 +2697,8 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             f"speech={speech_count} {percent:.0f}% {rate:.1f}/s "
             f"ETA {_mmss(eta)} {_current[0]}")
 
-    for (sha, need_t, need_c, mod_path, slot, sample_name) in progress(
+    for (sha, need_t, need_c, mod_path, slot, sample_name,
+         dom_period) in progress(
             pending, lambda p: _status()):
         _index += 1
         if prefetch_q is not None:
@@ -2741,8 +2778,12 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
             t_m = time.time()
             cls_failed = False
             try:
-                labels = classify_audio(audio, rate,
-                                        backend=classify_backend)
+                cls_rate = (3546895 / dom_period
+                            if dominant_rate and dom_period
+                            else rate)
+                labels = classify_audio(
+                    audio, cls_rate, backend=classify_backend,
+                    include_speech=dominant_rate)
             except Exception as e:  # noqa: BLE001 - one bad
                 # sample (e.g. too short for the network) must
                 # not abort the whole pass
@@ -2979,6 +3020,15 @@ def main_ai(argv, kind):
                         help="classify backend: PANNs CNN14 at 16 kHz "
                              "(default, fixed AudioSet labels) or LAION "
                              "CLAP zero-shot (free-text prompts, 48 kHz)")
+    if kind == "classify":
+        ap.add_argument("--dominant-rate", action="store_true",
+                        help="classify at each sample's dominant "
+                             "pattern period rate (3546895/period) "
+                             "instead of nominal; only samples "
+                             "with sample_periods rows are pending; "
+                             "labels stored as "
+                             "panns/cnn14-16k@dominant with "
+                             "speech-family scores always included")
     if kind == "both":
         ap.add_argument("--classify-model", default="panns",
                         choices=["panns", "clap"],
@@ -3030,7 +3080,9 @@ def main_ai(argv, kind):
         classify_backend=classify_backend,
         beam_size=args.beam_size if need_whisper else 5,
         vad_filter=args.vad if need_whisper else False,
-        temperature=args.temperature if need_whisper else None)
+        temperature=args.temperature if need_whisper else None,
+        dominant_rate=(getattr(args, "dominant_rate", False)
+                       and kind == "classify"))
     db.close()
     print(json.dumps({"kind": kind, "done": done, "skipped": skipped,
                       "timing": {k: v for k, v in timing.items()

@@ -169,6 +169,35 @@ def main():
             check("non-lock error raises", True)
         writer.close()
 
+    # dominant-rate classify: pending restricted to period
+    # rows, rate from dominant period, dominant model name
+    with tempfile.TemporaryDirectory() as td:
+        dom_path = os.path.join(td, "dom.db")
+        db, shas = seed_db(dom_path)
+        db.execute("INSERT INTO sample_periods VALUES (?,?,?)",
+                   (shas[0], 678, 3))
+        db.execute("INSERT INTO sample_periods VALUES (?,?,?)",
+                   (shas[0], 538, 1))
+        db.commit()
+        seen = []
+        def fake_classify(audio, rate, backend="panns",
+                          include_speech=False):
+            seen.append((rate, include_speech))
+            return [("Speech", 0.8), ("Music", 0.1)]
+        msdb.classify_audio = fake_classify
+        with redirect_stdout(io.StringIO()):
+            done, skipped, _ = msdb._ai_pass(
+                db, "classify", dominant_rate=True)
+        check("dominant pending only period samples", done == 1)
+        check("dominant rate from period 678",
+              seen and abs(seen[0][0] - 3546895 / 678) < 1
+              and seen[0][1] is True)
+        rows = db.execute(
+            "SELECT DISTINCT model FROM labels").fetchall()
+        check("labels under dominant model name",
+              rows == [(msdb.PANNS_DOMINANT_MODEL_NAME,)])
+        db.close()
+
     failed = [label for label, ok in CHECKS if not ok]
     print(f"{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
     return 1 if failed else 0

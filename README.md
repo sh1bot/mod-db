@@ -551,6 +551,7 @@ samples still missing a result, unless `--force` is given:
 ```
 python3 mod-sample-db.py transcribe --db mods.db [--limit 50] [--force]
 python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force] [--model pann|clap]
+python3 mod-sample-db.py classify --db mods.db --dominant-rate
 python3 mod-sample-db.py both --db mods.db [--limit 50] [--force] [--classify-model pann|clap]
 ```
 
@@ -563,6 +564,14 @@ sample missing only one stage runs only that one, so `both` is
 also the catch-up for a half-finished backlog. `done` counts
 samples, not stage results, and the timing summary splits the
 model total per stage (`transcribe model …s, classify model …s`).
+`classify --dominant-rate` re-classifies at each sample's
+dominant pattern-period rate (3546895/period) instead of
+nominal — PANNs at nominal rate hears off-nominal speech and
+instruments pitch-shifted, same bias as transcription. Only
+samples with `sample_periods` rows are pending; labels are
+stored as `panns/cnn14-16k@dominant`, top-5 plus speech-family
+scores always included so nominal→dominant deltas aren't
+censored by top-5 truncation. Requires `periods` first.
 Verified with stub models on a 299-sample test DB seeded with
 mixed states (5 samples with both stages, 2 labels-only, 1
 transcript-only): `both` did exactly the 294 pending samples,
