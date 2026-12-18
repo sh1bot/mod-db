@@ -129,6 +129,46 @@ def main():
           not os.path.exists(marker))
     db.close()
 
+    # writer lock retry: job lands after lock release;
+    # non-lock errors still raise immediately
+    import sqlite3
+    import threading
+    import time as _time
+    with tempfile.TemporaryDirectory() as td:
+        lock_db = os.path.join(td, "lock.db")
+        setup = msdb.connect_db(lock_db)
+        setup.close()
+        holder = sqlite3.connect(lock_db, check_same_thread=False)
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute(
+            "INSERT INTO mods VALUES ('x','p','s',0)")
+        writer = sqlite3.connect(lock_db, timeout=0)
+        payload = {"model": "test", "language": "en",
+                   "text": "hello", "confidence": 0.9,
+                   "no_speech_prob": 0.0, "vad": 0,
+                   "temperature": 0.0, "beam_size": 5}
+        def release():
+            _time.sleep(0.4)
+            holder.commit()
+            holder.close()
+        threading.Thread(target=release).start()
+        msdb._write_with_lock_retry(
+            writer, "transcribe", "sha1", payload, None,
+            deadline_s=10, retry_delay_s=0.05)
+        row = writer.execute(
+            "SELECT text FROM transcripts WHERE sample_sha='sha1'"
+        ).fetchone()
+        check("write lands after lock release",
+              row is not None and row[0] == "hello")
+        try:
+            msdb._write_with_lock_retry(
+                writer, "transcribe", "sha2", {"model": "test"},
+                None, deadline_s=10, retry_delay_s=0.05)
+            check("non-lock error raises", False)
+        except KeyError:
+            check("non-lock error raises", True)
+        writer.close()
+
     failed = [label for label, ok in CHECKS if not ok]
     print(f"{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
     return 1 if failed else 0

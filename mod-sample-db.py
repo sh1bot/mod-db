@@ -2279,6 +2279,48 @@ def _write_result(conn, kind, sha, payload, label_model):
                 (sha, label_model, label, score))
 
 
+def _write_with_lock_retry(conn, kind, sha, payload, label_model,
+                           deadline_s=3600.0, retry_delay_s=5.0):
+    """Write one result and commit, riding out DB locks.
+
+    A concurrent regroup/reversed final phase (DELETE plus
+    row-by-row inserts in one transaction) can hold the write
+    lock past connect_db's 60s busy timeout; the lock then
+    raises inside _write_result's first statement, not at
+    commit, so retrying only the commit is not enough.  Retry
+    the whole job — rollback, wait, re-execute, commit — for
+    up to deadline_s, logging once a minute.  The write queue
+    is bounded, so waiting stalls the main thread (GPU idle)
+    rather than growing memory.  Non-lock errors raise at once.
+    Returns (db_s, commit_s) for the successful attempt.
+    """
+    import time
+    start = time.time()
+    last_log = start
+    while True:
+        try:
+            t_db = time.time()
+            _write_result(conn, kind, sha, payload, label_model)
+            db_s = time.time() - t_db
+            t_c = time.time()
+            conn.commit()
+            return db_s, time.time() - t_c
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            conn.rollback()
+            waited = time.time() - start
+            if waited >= deadline_s:
+                raise
+            if time.time() - last_log >= 60:
+                print(f"  writer waiting on database lock "
+                      f"({waited:.0f}s so far)", file=sys.stderr,
+                      flush=True)
+                last_log = time.time()
+            time.sleep(retry_delay_s)
+
+
 def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
              classify_backend="panns", beam_size=5, vad_filter=False,
              temperature=None):
@@ -2508,21 +2550,14 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                 if job is None:
                     return
                 _kind, _sha, _payload = job
-                t_db = time.time()
                 try:
-                    _write_result(wdb, _kind, _sha, _payload,
-                                  label_model)
+                    db_s, commit_s = _write_with_lock_retry(
+                        wdb, _kind, _sha, _payload, label_model)
                 except Exception as e:  # noqa: BLE001 - report it
                     state["error"] = e
                     return
-                state["db_s"] += time.time() - t_db
-                t_c = time.time()
-                try:
-                    _commit_with_retry(wdb)
-                except Exception as e:  # noqa: BLE001
-                    state["error"] = e
-                    return
-                state["commit_s"] += time.time() - t_c
+                state["db_s"] += db_s
+                state["commit_s"] += commit_s
                 out_q.put(_sha)
         finally:
             wdb.close()
