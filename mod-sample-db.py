@@ -5356,7 +5356,9 @@ def repair(db, apply=False, limit=0):
     repaired modules audit exact on rerun.
     """
     mods = db.execute(
-        "SELECT mod_sha, path FROM mods ORDER BY path").fetchall()
+        "SELECT mod_sha, path FROM mods WHERE "
+        "lower(path) LIKE '%.mod%' OR lower(path) LIKE '%.mdz%' "
+        "OR lower(path) LIKE '%/mod.%' ORDER BY path").fetchall()
     if limit:
         mods = mods[:limit]
     stats = {"wrong_modules": 0, "repaired": 0,
