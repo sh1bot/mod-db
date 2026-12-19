@@ -5444,7 +5444,7 @@ def _module_magic(path):
         if stripped.endswith((".mod", ".mdz")) or \
                 stripped.startswith("mod."):
             if _looks_like_15_sample_mod(data):
-                return ""
+                return "15ST"
             return magic.decode("latin-1")
     return ""
 
@@ -5472,8 +5472,8 @@ def repair(db, apply=False, limit=0):
         "OR lower(path) LIKE '%.bz2%' OR lower(path) LIKE '%.xz%' "
         "OR lower(path) LIKE '%.zst%') "
         "AND (magic IS NULL OR magic NOT IN "
-        "('M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', 'N.T.', "
-        "'EXO4', 'FA04', 'TDZ1')) "
+        "('15ST', 'M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', "
+        "'N.T.', 'EXO4', 'FA04', 'TDZ1')) "
         "ORDER BY path").fetchall()
     if limit:
         mods = mods[:limit]
