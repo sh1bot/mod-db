@@ -4909,7 +4909,49 @@ def _alt_hash(sample):
     ).hexdigest()
 
 
-def audit(db_path, limit=0, examples=10):
+_OLD_MAGICS_31 = {b"M.K.", b"M!K!", b"FLT4", b"4CHN", b"6CHN",
+                  b"8CHN", b"CD81", b"OKTA", b"FLT8"}
+
+
+def _audit_suspect(path):
+    """True when old and new parsers could disagree on this file.
+
+    Only MOD-dispatched names (.mod/.mdz/mod.) can differ:
+    multichannel magics (wrong bytes under the old parser),
+    magics the old set rejected (alt-hash rows via libxmp),
+    and no-magic files that are not plausible 15-sample MODs
+    (old parser sliced them at MOD offsets, new validation
+    falls through to libxmp).  Everything else parses
+    identically and can only audit exact.
+    """
+    name = os.path.basename(path).lower()
+    if not (name.endswith((".mod", ".mdz"))
+            or name.startswith("mod.")):
+        return False
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1088)
+    except OSError:
+        return True
+    magic = head[1080:1084]
+    channels = _mod_magic_channels(magic)
+    if channels:
+        return channels != 4 or magic not in _OLD_MAGICS_31
+    if len(head) >= 1084 and _looks_like_15_sample_mod(head):
+        return False
+    # Compressed or renamed non-MOD: expand to check properly.
+    try:
+        data, _inner = _read_expanded(path)
+    except Exception:  # noqa: BLE001
+        return True
+    magic = data[1080:1084]
+    channels = _mod_magic_channels(magic)
+    if channels:
+        return channels != 4 or magic not in _OLD_MAGICS_31
+    return not _looks_like_15_sample_mod(data)
+
+
+def audit(db_path, limit=0, examples=10, fast=False):
     """Read-only reparse-and-compare audit.
 
     Reparses every module with the current parser and compares
@@ -4938,6 +4980,10 @@ def audit(db_path, limit=0, examples=10):
         stored = dict(db.execute(
             "SELECT slot, sample_sha FROM occurrences "
             "WHERE mod_sha=?", (mod_sha,)).fetchall())
+        if fast and not _audit_suspect(path):
+            cats["exact"] += len(stored)
+            mod_cats["exact"] += 1
+            continue
         try:
             _name, samples = _parse_module(path)
         except Exception:  # noqa: BLE001 - count and move on
@@ -5067,9 +5113,16 @@ def main_audit(argv):
     ap.add_argument("--db", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--examples", type=int, default=10)
+    ap.add_argument("--fast", action="store_true",
+                    help="header prefilter: only fully reparse "
+                         "modules where old and new parsers "
+                         "could disagree (multichannel/rejected "
+                         "magics, renamed non-MODs); the rest "
+                         "count exact without reparsing")
     args = ap.parse_args(argv)
     print(json.dumps(audit(args.db, limit=args.limit,
-                           examples=args.examples), indent=2))
+                           examples=args.examples,
+                           fast=args.fast), indent=2))
     return 0
 
 
