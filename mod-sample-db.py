@@ -5022,11 +5022,16 @@ def convert_fingerprints(db_path, vacuum=False):
             [(pack_waveform_fp(unpack_waveform_fp(wfp)), sha)
              for sha, wfp in rows])
         _commit_with_retry(db)
+        # Bound WAL growth to one batch: without this the WAL
+        # grows to every touched page (~12GB at 1.56M samples)
+        # and stays through drop/vacuum.
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         done += len(rows)
         print(f"packed {done}/{total}", flush=True)
     if "fingerprint" in cols:
         db.execute("ALTER TABLE samples DROP COLUMN fingerprint")
         _commit_with_retry(db)
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         print("dropped spectral fingerprint column")
     if vacuum:
         print("vacuuming (exclusive, may take a while)...")
