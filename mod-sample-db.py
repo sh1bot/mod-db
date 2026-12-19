@@ -1767,6 +1767,9 @@ def _migrate_schema(db):
     db.execute(
         "CREATE INDEX IF NOT EXISTS occurrences_mod_sha "
         "ON occurrences(mod_sha)")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS reversed_pairs_sha_b "
+        "ON reversed_pairs(sha_b)")
     db.commit()
     cols = [r[1] for r in db.execute("PRAGMA table_info(mods)")]
     if cols and "magic" not in cols:
@@ -5610,9 +5613,10 @@ def repair(db, apply=False, limit=0):
                 "VALUES (NULL,?,?,?,?,?)",
                 (sha, mod_sha, slot, sample["name"],
                  sample["volume"]))
-        _commit_with_retry(db)
-        _magic_pending = 0
         stats["repaired"] += 1
+        if stats["repaired"] % 50 == 0:
+            _commit_with_retry(db)
+            _magic_pending = 0
     if apply:
         _commit_with_retry(db)
     return stats
