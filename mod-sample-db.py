@@ -4215,8 +4215,9 @@ def main_backfill(argv):
     db = connect_db(args.db)
     if args.attribute == "magic":
         rows = db.execute(
-            "SELECT mod_sha, path FROM mods WHERE magic IS NULL "
-            "ORDER BY path").fetchall()
+            "SELECT mod_sha, path FROM mods "
+            + ("" if args.force else "WHERE magic IS NULL ")
+            + "ORDER BY path").fetchall()
         if args.limit:
             rows = rows[:args.limit]
         done = skipped = 0
@@ -5426,18 +5427,25 @@ def _module_magic(path):
     if stripped == name:
         try:
             with open(path, "rb") as f:
-                head = f.read(1084)
+                data = f.read()
         except OSError:
-            return ""
-        if len(head) >= 1084 and _mod_magic_channels(head[1080:1084]):
-            return head[1080:1084].decode("latin-1")
-        return ""
-    try:
-        data, _inner = _read_expanded(path)
-    except Exception:  # noqa: BLE001
-        return ""
-    if len(data) >= 1084 and _mod_magic_channels(data[1080:1084]):
-        return data[1080:1084].decode("latin-1")
+            return None
+    else:
+        try:
+            data, _inner = _read_expanded(path)
+        except Exception:  # noqa: BLE001
+            return None
+    if len(data) >= 1084:
+        magic = data[1080:1084]
+        if _mod_magic_channels(magic):
+            return magic.decode("latin-1")
+        # Unknown 4 bytes: store them; prefilter visits
+        # anything not in the safe list.
+        if stripped.endswith((".mod", ".mdz")) or \
+                stripped.startswith("mod."):
+            if _looks_like_15_sample_mod(data):
+                return ""
+            return magic.decode("latin-1")
     return ""
 
 
@@ -5464,7 +5472,7 @@ def repair(db, apply=False, limit=0):
         "OR lower(path) LIKE '%.bz2%' OR lower(path) LIKE '%.xz%' "
         "OR lower(path) LIKE '%.zst%') "
         "AND (magic IS NULL OR magic NOT IN "
-        "('', 'M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', 'N.T.', "
+        "('M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', 'N.T.', "
         "'EXO4', 'FA04', 'TDZ1')) "
         "ORDER BY path").fetchall()
     if limit:
@@ -5480,7 +5488,7 @@ def repair(db, apply=False, limit=0):
         if apply:
             db.execute(
                 "UPDATE mods SET magic=? WHERE mod_sha=? "
-                "AND magic IS NULL",
+                "AND (magic IS NULL OR magic='')",
                 (_module_magic(path), mod_sha))
             _magic_pending += 1
             if _magic_pending >= 1000:
