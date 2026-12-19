@@ -4960,6 +4960,10 @@ def _audit_suspect(path):
                 stripped = True
     if not (name.endswith((".mod", ".mdz"))
             or name.startswith("mod.")):
+        # Known non-MOD dispatch settles it without expanding.
+        if any(name.endswith(ext) for ext in MODULE_EXTS) or \
+                name.startswith(_MODULE_PREFIXES):
+            return False
         # Archive-wrapped module: scan dispatched on the inner
         # name, so expand and judge that.
         try:
@@ -5399,15 +5403,18 @@ def repair(db, apply=False, limit=0):
             stats["unparseable"] += 1
             continue
         wrong = alt = False
+        wrong_shas = set()
         for slot, sha in stored.items():
             if slot >= len(samples) or samples[slot]["length"] == 0:
                 wrong = True
+                wrong_shas.add(sha)
             elif _sample_hashes(samples[slot])[0] == sha:
                 pass
             elif _alt_hash(samples[slot]) == sha:
                 alt = True
             else:
                 wrong = True
+                wrong_shas.add(sha)
         if alt and not wrong:
             stats["alt_hash_modules"] += 1
             continue
@@ -5416,7 +5423,7 @@ def repair(db, apply=False, limit=0):
         stats["wrong_modules"] += 1
         if not apply:
             continue
-        old_shas = set(stored.values())
+        old_shas = wrong_shas
         db.execute("DELETE FROM occurrences WHERE mod_sha=?",
                    (mod_sha,))
         db.execute("DELETE FROM mods WHERE mod_sha=?", (mod_sha,))
