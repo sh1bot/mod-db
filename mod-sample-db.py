@@ -5500,7 +5500,7 @@ def repair(db, apply=False, limit=0):
     for mod_sha, path in progress(
             mods, lambda p: f"[{p.i}/{p.total}] repair "
                             f"{p.percent:.0f}% {p.throughput:.1f}/s "
-                            f"ETA {p.eta_mmss}"):
+                            f"ETA {p.eta_mmss} {p.value[1]}"):
         if apply:
             db.execute(
                 "UPDATE mods SET magic=? WHERE mod_sha=? "
