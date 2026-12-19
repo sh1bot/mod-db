@@ -5449,13 +5449,21 @@ def repair(db, apply=False, limit=0):
     their rows.  Dry-run unless apply; resumable because
     repaired modules audit exact on rerun.
     """
+    # Known 4-channel magic / checked-no-magic rows are exact
+    # by construction; only unchecked or suspect-magic rows
+    # need visiting.  Old-magic 4-channel set mirrors
+    # _OLD_MAGICS_31.
     mods = db.execute(
         "SELECT mod_sha, path FROM mods WHERE "
-        "lower(path) LIKE '%.mod%' OR lower(path) LIKE '%.mdz%' "
+        "(lower(path) LIKE '%.mod%' OR lower(path) LIKE '%.mdz%' "
         "OR lower(path) LIKE '%/mod.%' "
         "OR lower(path) LIKE '%.zip%' OR lower(path) LIKE '%.gz%' "
         "OR lower(path) LIKE '%.bz2%' OR lower(path) LIKE '%.xz%' "
-        "OR lower(path) LIKE '%.zst%' ORDER BY path").fetchall()
+        "OR lower(path) LIKE '%.zst%') "
+        "AND (magic IS NULL OR magic NOT IN "
+        "('', 'M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', 'N.T.', "
+        "'EXO4', 'FA04', 'TDZ1')) "
+        "ORDER BY path").fetchall()
     if limit:
         mods = mods[:limit]
     stats = {"wrong_modules": 0, "repaired": 0,
