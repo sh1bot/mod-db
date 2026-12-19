@@ -218,5 +218,35 @@ with tempfile.TemporaryDirectory() as td:
     check("audit wrong", result["slots"]["wrong"] == 1
           and result["wrong_samples"] == 1)
 
+# fingerprint packing + conversion of a legacy DB
+with tempfile.TemporaryDirectory() as td:
+    mod_path = os.path.join(td, "song.mod")
+    with open(mod_path, "wb") as f:
+        f.write(make_mod({(0, 0, 0): (1, 678)}))
+    db_path = os.path.join(td, "mods.db")
+    msdb.scan(td, db_path, None, write_audio=False, no_group=True)
+    db = sqlite3.connect(db_path)
+    blob = db.execute("SELECT waveform_fp FROM samples").fetchone()[0]
+    check("scan writes packed 512B waveform fp", len(blob) == 512)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
+    check("new DB has no spectral fingerprint column",
+          "fingerprint" not in cols)
+    # simulate legacy DB: float32 waveform + spectral column
+    vec = msdb.unpack_waveform_fp(blob)
+    db.execute("ALTER TABLE samples ADD COLUMN fingerprint BLOB")
+    db.execute("UPDATE samples SET waveform_fp=?, fingerprint=?",
+               (vec.tobytes(), b"x" * 4096))
+    db.commit(); db.close()
+    result = msdb.convert_fingerprints(db_path)
+    db = sqlite3.connect(db_path)
+    blob2 = db.execute("SELECT waveform_fp FROM samples").fetchone()[0]
+    cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
+    db.close()
+    check("conversion packs and drops spectral",
+          result["packed"] == 1 and len(blob2) == 512
+          and "fingerprint" not in cols)
+    check("packed cosine preserved",
+          float(msdb.unpack_waveform_fp(blob2) @ vec) > 0.999)
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)

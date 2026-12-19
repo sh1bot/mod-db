@@ -1345,6 +1345,36 @@ def waveform_fingerprint(data, src_rate=NOMINAL_RATE, n_points=512):
     return (vec / nrm).astype(np.float32) if nrm > 0 else vec.astype(np.float32)
 
 
+def pack_waveform_fp(vec):
+    """512 float32 -> 512 int8 bytes, scaled to the vector max.
+
+    Cosine is scale-invariant and readers renormalise, so the
+    per-vector scale need not be stored.  Packed cosine against
+    the original is >0.999 for typical fingerprints.
+    """
+    peak = float(np.max(np.abs(vec))) if len(vec) else 0.0
+    if peak == 0:
+        return bytes(len(vec))
+    return np.round(vec / peak * 127).astype(np.int8).tobytes()
+
+
+def unpack_waveform_fp(blob):
+    """Stored waveform_fp -> unit float32 vector.
+
+    Accepts both the packed int8 form (512 bytes, current) and
+    the legacy float32 form (2048 bytes), so readers work
+    before, during and after the conversion.
+    """
+    if not blob:
+        return np.zeros(512, dtype=np.float32)
+    if len(blob) == 512:
+        vec = np.frombuffer(blob, dtype=np.int8).astype(np.float32)
+    else:
+        vec = np.frombuffer(blob, dtype=np.float32).copy()
+    nrm = float(np.linalg.norm(vec))
+    return vec / nrm if nrm > 0 else vec
+
+
 def cosine(a, b):
     return float(np.dot(a, b))
 
@@ -1601,7 +1631,7 @@ CREATE TABLE IF NOT EXISTS file_index(
 -- mods (keyed by mod_sha) remains the authoritative record; a
 -- file_index hit for a mod_sha that is not in mods is re-scanned.
 CREATE TABLE IF NOT EXISTS samples(
-  sha256 TEXT PRIMARY KEY, fingerprint BLOB, waveform_fp BLOB,
+  sha256 TEXT PRIMARY KEY, waveform_fp BLOB,
   n_bytes INT, n_samples INT,
   loop_start INT, loop_len INT, wav_path TEXT, rate INT,
   reversed_sha256 TEXT);
@@ -3300,13 +3330,13 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
                 "WHERE sha256 LIKE ?", (similar_sha + "%",)).fetchone()
             if not row or not row[0]:
                 raise ValueError(f"no sample with sha prefix {similar_sha}")
-            target_wfp = np.frombuffer(row[0], dtype=np.float32)
+            target_wfp = unpack_waveform_fp(row[0])
         scored = []
         for sha2, wfp in db.execute(
                 "SELECT sha256, waveform_fp FROM samples"):
             if not wfp:
                 continue
-            score = cosine(target_wfp, np.frombuffer(wfp, dtype=np.float32))
+            score = cosine(target_wfp, unpack_waveform_fp(wfp))
             if score >= near_threshold:
                 scored.append((score, sha2))
         scored.sort(reverse=True)
@@ -3563,7 +3593,7 @@ def group_samples(db, near_threshold=0.92):
     mat = np.zeros((len(rows), 512), dtype=np.float32)
     for i, (_, wfp) in enumerate(rows):
         if wfp:
-            v = np.frombuffer(wfp, dtype=np.float32)
+            v = unpack_waveform_fp(wfp)
             if len(v) == 512:
                 mat[i] = v
     # Rows with a zero fingerprint (silent/constant samples) stay
@@ -3640,7 +3670,7 @@ def reversed_pairs(db, threshold=0.92):
     mat = np.zeros((len(rows), 512), dtype=np.float32)
     for i, (_, wfp, _) in enumerate(rows):
         if wfp:
-            v = np.frombuffer(wfp, dtype=np.float32)
+            v = unpack_waveform_fp(wfp)
             if len(v) == 512:
                 mat[i] = v
     rev = mat[:, ::-1]
@@ -4574,9 +4604,6 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             audio = unlooped(s["data"], s["loop_start"], s["loop_len"])
             rate = int(s.get("rate") or NOMINAL_RATE)
             _t = time.time()
-            fp = fingerprint(audio, src_rate=rate)
-            _fp_s += time.time() - _t
-            _t = time.time()
             wfp = waveform_fingerprint(audio, src_rate=rate)
             _wfp_s += time.time() - _t
             if write_audio:
@@ -4587,7 +4614,7 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
             else:
                 wav_path = None
             sample_rows.append(
-                (sha, fp.tobytes(), wfp.tobytes(), len(raw), len(audio),
+                (sha, pack_waveform_fp(wfp), len(raw), len(audio),
                  s["loop_start"], s["loop_len"], wav_path, rate,
                  reversed_sha))
             stats["new_samples"] += 1
@@ -4644,7 +4671,9 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
         stats["mods"] += 1
         for row in sample_rows:
             _db_execute(
-                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)", row)
+                "INSERT INTO samples (sha256, waveform_fp, n_bytes, "
+                "n_samples, loop_start, loop_len, wav_path, rate, "
+                "reversed_sha256) VALUES (?,?,?,?,?,?,?,?,?)", row)
         for row in occ_rows:
             _db_execute(
                 "INSERT OR IGNORE INTO occurrences VALUES (NULL,?,?,?,?,?)",
@@ -4966,6 +4995,62 @@ def audit(db_path, limit=0, examples=10):
             "wrong_examples": wrong_examples}
 
 
+def convert_fingerprints(db_path, vacuum=False):
+    """Pack waveform fingerprints; drop spectral fingerprint.
+
+    Batched updates with commits, so interrupting is safe and
+    rerunning resumes (packed rows are skipped by length).
+    The spectral column is dropped at the end; --vacuum then
+    rewrites the file to return freed pages to the OS
+    (needs scratch space roughly the new DB size, exclusive
+    access).  Readers accept both waveform forms throughout.
+    """
+    db = connect_db(db_path)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(samples)")]
+    total = db.execute(
+        "SELECT COUNT(*) FROM samples "
+        "WHERE LENGTH(waveform_fp) > 512").fetchone()[0]
+    done = 0
+    while True:
+        rows = db.execute(
+            "SELECT sha256, waveform_fp FROM samples "
+            "WHERE LENGTH(waveform_fp) > 512 LIMIT 10000").fetchall()
+        if not rows:
+            break
+        db.executemany(
+            "UPDATE samples SET waveform_fp=? WHERE sha256=?",
+            [(pack_waveform_fp(unpack_waveform_fp(wfp)), sha)
+             for sha, wfp in rows])
+        _commit_with_retry(db)
+        done += len(rows)
+        print(f"packed {done}/{total}", flush=True)
+    if "fingerprint" in cols:
+        db.execute("ALTER TABLE samples DROP COLUMN fingerprint")
+        _commit_with_retry(db)
+        print("dropped spectral fingerprint column")
+    if vacuum:
+        print("vacuuming (exclusive, may take a while)...")
+        db.execute("VACUUM")
+        print("vacuum done")
+    db.close()
+    return {"packed": done, "total": total}
+
+
+def main_convert(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py convert-fingerprints",
+        description="Pack waveform fingerprints to int8 and "
+                    "drop the unused spectral fingerprint "
+                    "column.  Resumable; --vacuum shrinks the "
+                    "file afterwards.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--vacuum", action="store_true")
+    args = ap.parse_args(argv)
+    print(json.dumps(convert_fingerprints(
+        args.db, vacuum=args.vacuum), indent=2))
+    return 0
+
+
 def main_audit(argv):
     ap = argparse.ArgumentParser(
         prog="mod-sample-db.py audit",
@@ -4997,6 +5082,8 @@ def main(argv=None):
         return main_periods(argv[1:])
     if argv and argv[0] == "audit":
         return main_audit(argv[1:])
+    if argv and argv[0] == "convert-fingerprints":
+        return main_convert(argv[1:])
     if argv and argv[0] == "backfill":
         return main_backfill(argv[1:])
     if argv and argv[0] == "rate-sweep":

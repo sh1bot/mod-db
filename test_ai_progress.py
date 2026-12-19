@@ -36,8 +36,8 @@ def seed_db(path, n=3):
         sha = hashlib.sha256(f"sample-{i}".encode()).hexdigest()
         shas.append(sha)
         db.execute(
-            "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (sha, b"", b"", 100, 100, 0, 0, None, 8287, None))
+            "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?)",
+            (sha, b"", 100, 100, 0, 0, None, 8287, None))
         db.execute(
             "INSERT INTO occurrences VALUES (NULL,?,?,?,?,?)",
             (sha, "modsha", i + 1, f"voice{i}", 64))
