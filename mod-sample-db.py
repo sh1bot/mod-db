@@ -4202,7 +4202,7 @@ def main_backfill(argv):
                     "nothing pending does nothing.")
     ap.add_argument("--db", required=True)
     ap.add_argument("--attribute", default="rate",
-                    choices=sorted(BACKFILL_ATTRS),
+                    choices=sorted(BACKFILL_ATTRS) + ["magic"],
                     help="which attribute to fill (default: rate)")
     ap.add_argument("--limit", type=int, default=0,
                     help="only process this many samples (0 = all pending)")
@@ -4210,8 +4210,33 @@ def main_backfill(argv):
                     help="recompute samples that already have a value")
     args = ap.parse_args(argv)
     db = connect_db(args.db)
-    done, skipped, timing = _backfill(
-        db, args.attribute, limit=args.limit, force=args.force)
+    if args.attribute == "magic":
+        rows = db.execute(
+            "SELECT mod_sha, path FROM mods WHERE magic IS NULL "
+            "ORDER BY path").fetchall()
+        if args.limit:
+            rows = rows[:args.limit]
+        done = skipped = 0
+        for mod_sha, path in progress(
+                rows, lambda p: f"[{p.i}/{p.total}] backfill magic "
+                                f"{p.percent:.0f}% "
+                                f"{p.throughput:.1f}/s "
+                                f"ETA {p.eta_mmss}"):
+            magic = _module_magic(path)
+            db.execute("UPDATE mods SET magic=? WHERE mod_sha=?",
+                       (magic, mod_sha))
+            if magic:
+                done += 1
+            else:
+                skipped += 1
+            if (done + skipped) % 1000 == 0:
+                _commit_with_retry(db)
+        _commit_with_retry(db)
+        timing = {}
+    else:
+        done, skipped, timing = _backfill(
+            db, args.attribute, limit=args.limit,
+            force=args.force)
     db.close()
     print(json.dumps({"kind": "backfill", "attribute": args.attribute,
                       "done": done, "skipped": skipped,
@@ -5375,6 +5400,44 @@ def main_rescue(argv):
     return 0
 
 
+def _module_magic(path):
+    """4-byte MOD magic at offset 1080, or '' if checked absent.
+
+    Header-only for plain files; expands only compressed or
+    bare-archive names; known non-MOD names return '' unopened.
+    """
+    name = os.path.basename(path).lower()
+    stripped = name
+    changed = True
+    while changed:
+        changed = False
+        for suffix in (".gz", ".zip", ".bz2", ".xz", ".zst", ".zz"):
+            if stripped.endswith(suffix):
+                stripped = stripped[:-len(suffix)]
+                changed = True
+    if not (stripped.endswith((".mod", ".mdz"))
+            or stripped.startswith("mod.")):
+        if any(stripped.endswith(ext) for ext in MODULE_EXTS) or \
+                stripped.startswith(_MODULE_PREFIXES):
+            return ""
+    if stripped == name:
+        try:
+            with open(path, "rb") as f:
+                head = f.read(1084)
+        except OSError:
+            return ""
+        if len(head) >= 1084 and _mod_magic_channels(head[1080:1084]):
+            return head[1080:1084].decode("latin-1")
+        return ""
+    try:
+        data, _inner = _read_expanded(path)
+    except Exception:  # noqa: BLE001
+        return ""
+    if len(data) >= 1084 and _mod_magic_channels(data[1080:1084]):
+        return data[1080:1084].decode("latin-1")
+    return ""
+
+
 def repair(db, apply=False, limit=0):
     """Repair wrong-audio modules identified by reparse.
 
@@ -5398,10 +5461,20 @@ def repair(db, apply=False, limit=0):
     stats = {"wrong_modules": 0, "repaired": 0,
              "orphan_samples": 0, "alt_hash_modules": 0,
              "unparseable": 0}
+    _magic_pending = 0
     for mod_sha, path in progress(
             mods, lambda p: f"[{p.i}/{p.total}] repair "
                             f"{p.percent:.0f}% {p.throughput:.1f}/s "
                             f"ETA {p.eta_mmss}"):
+        if apply:
+            db.execute(
+                "UPDATE mods SET magic=? WHERE mod_sha=? "
+                "AND magic IS NULL",
+                (_module_magic(path), mod_sha))
+            _magic_pending += 1
+            if _magic_pending >= 1000:
+                _commit_with_retry(db)
+                _magic_pending = 0
         if not _audit_suspect(path):
             continue
         stored = dict(db.execute(
@@ -5503,7 +5576,10 @@ def repair(db, apply=False, limit=0):
                 (sha, mod_sha, slot, sample["name"],
                  sample["volume"]))
         _commit_with_retry(db)
+        _magic_pending = 0
         stats["repaired"] += 1
+    if apply:
+        _commit_with_retry(db)
     return stats
 
 
