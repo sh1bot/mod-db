@@ -5466,15 +5466,31 @@ def repair(db, apply=False, limit=0):
     # _OLD_MAGICS_31.
     mods = db.execute(
         "SELECT mod_sha, path FROM mods WHERE "
-        "(lower(path) LIKE '%.mod%' OR lower(path) LIKE '%.mdz%' "
-        "OR lower(path) LIKE '%/mod.%' "
-        "OR lower(path) LIKE '%.zip%' OR lower(path) LIKE '%.gz%' "
-        "OR lower(path) LIKE '%.bz2%' OR lower(path) LIKE '%.xz%' "
-        "OR lower(path) LIKE '%.zst%') "
-        "AND (magic IS NULL OR magic NOT IN "
+        "magic IS NULL OR magic NOT IN "
         "('15ST', 'M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', "
-        "'N.T.', 'EXO4', 'FA04', 'TDZ1')) "
+        "'N.T.', 'EXO4', 'FA04', 'TDZ1') "
         "ORDER BY path").fetchall()
+    # Basename dispatch filter (path LIKE false-matches
+    # ftp.modland.com): keep MOD/archive names, drop known
+    # non-MOD unopened.
+    def _keep(path):
+        name = os.path.basename(path).lower()
+        changed = True
+        while changed:
+            changed = False
+            for suffix in (".gz", ".zip", ".bz2", ".xz",
+                           ".zst", ".zz"):
+                if name.endswith(suffix):
+                    name = name[:-len(suffix)]
+                    changed = True
+        if name.endswith((".mod", ".mdz")) or \
+                name.startswith("mod."):
+            return True
+        if any(name.endswith(ext) for ext in MODULE_EXTS) or \
+                name.startswith(_MODULE_PREFIXES):
+            return False
+        return True  # bare archive/unknown: judge inner name
+    mods = [(sha, path) for sha, path in mods if _keep(path)]
     if limit:
         mods = mods[:limit]
     stats = {"wrong_modules": 0, "repaired": 0,
