@@ -2414,7 +2414,7 @@ def _pending_shas(db, kind, force=False, label_model=None,
         "LEFT JOIN occurrences o ON o.id = f.fid "
         "LEFT JOIN mods m ON m.mod_sha = o.mod_sha "
         "LEFT JOIN (SELECT o2.mod_sha AS ms, SUM("
-        "  (s2.n_samples BETWEEN 4143 AND 82870) * 2"
+        "  (s2.n_samples BETWEEN 0.5*COALESCE(NULLIF(s2.rate,0),8287) AND 10*COALESCE(NULLIF(s2.rate,0),8287)) * 2"
         "  + (LOWER(o2.sample_name) LIKE '%voice%'"
         "     OR LOWER(o2.sample_name) LIKE '%vox%'"
         "     OR LOWER(o2.sample_name) LIKE '%speech%'"
@@ -4951,6 +4951,10 @@ def _audit_suspect(path):
     identically and can only audit exact.
     """
     name = os.path.basename(path).lower()
+    for suffix in (".gz", ".zip", ".bz2", ".xz", ".zst", ".zz"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
     if not (name.endswith((".mod", ".mdz"))
             or name.startswith("mod.")):
         return False
@@ -4999,6 +5003,7 @@ def audit(db_path, limit=0, examples=10, fast=False):
     wrong_shas = set()
     alt_shas = set()
     wrong_examples = []
+    unparseable_examples = []
     for mod_sha, path in progress(
             mods, lambda p: f"[{p.i}/{p.total}] audit "
                             f"{p.percent:.0f}% {p.throughput:.1f}/s "
@@ -5012,9 +5017,11 @@ def audit(db_path, limit=0, examples=10, fast=False):
             continue
         try:
             _name, samples = _parse_module(path)
-        except Exception:  # noqa: BLE001 - count and move on
+        except Exception as e:  # noqa: BLE001 - count and move on
             mod_cats["unparseable"] += 1
             cats["unparseable"] += len(stored)
+            if len(unparseable_examples) < examples:
+                unparseable_examples.append((path, str(e)))
             continue
         mod_wrong = mod_alt = False
         for slot, sha in stored.items():
@@ -5064,7 +5071,8 @@ def audit(db_path, limit=0, examples=10, fast=False):
             "alt_hash_samples": len(alt_shas),
             "alt_hash_transcripts": alt_t,
             "alt_hash_labelled": alt_l,
-            "wrong_examples": wrong_examples}
+            "wrong_examples": wrong_examples,
+            "unparseable_examples": unparseable_examples}
 
 
 def convert_fingerprints(db_path, vacuum=False):
@@ -5181,10 +5189,12 @@ def classify_sweep(db, limit=0, force=False,
         "           JOIN samples s2 ON s2.sha256=o2.sample_sha "
         "           WHERE s2.n_samples BETWEEN 4143 AND 82870 "
         "           GROUP BY o2.mod_sha) sc ON sc.ms=m.mod_sha "
-        "WHERE s.n_samples BETWEEN ? AND ? "
+        "WHERE s.n_samples BETWEEN "
+        "0.5*COALESCE(NULLIF(s.rate,0),8287) AND "
+        "10*COALESCE(NULLIF(s.rate,0),8287) "
         + ("" if force else "AND w.sample_sha IS NULL ")
         + "ORDER BY COALESCE(sc.score, 0) DESC, m.path, s.sha256",
-        (int(0.5 * NOMINAL_RATE), int(10 * NOMINAL_RATE))
+        ()
     ).fetchall()
     if limit:
         rows = rows[:limit]
@@ -5334,6 +5344,130 @@ def main_rescue(argv):
     return 0
 
 
+def repair(db, apply=False, limit=0):
+    """Repair wrong-audio modules identified by reparse.
+
+    Suspect modules are reparsed and classified as audit
+    does; wrong modules only are repaired: occurrences/mods
+    rows and orphaned samples (with transcripts, labels,
+    groups, sweep, rescue, reversed pairs) deleted, module
+    reinserted from the fresh parse.  Shared samples keep
+    their rows.  Dry-run unless apply; resumable because
+    repaired modules audit exact on rerun.
+    """
+    mods = db.execute(
+        "SELECT mod_sha, path FROM mods ORDER BY path").fetchall()
+    if limit:
+        mods = mods[:limit]
+    stats = {"wrong_modules": 0, "repaired": 0,
+             "orphan_samples": 0, "alt_hash_modules": 0,
+             "unparseable": 0}
+    for mod_sha, path in progress(
+            mods, lambda p: f"[{p.i}/{p.total}] repair "
+                            f"{p.percent:.0f}% {p.throughput:.1f}/s "
+                            f"ETA {p.eta_mmss}"):
+        if not _audit_suspect(path):
+            continue
+        stored = dict(db.execute(
+            "SELECT slot, sample_sha FROM occurrences "
+            "WHERE mod_sha=?", (mod_sha,)).fetchall())
+        try:
+            song_name, samples = _parse_module(path)
+        except Exception:  # noqa: BLE001
+            stats["unparseable"] += 1
+            continue
+        wrong = alt = False
+        for slot, sha in stored.items():
+            if slot >= len(samples) or samples[slot]["length"] == 0:
+                wrong = True
+            elif _sample_hashes(samples[slot])[0] == sha:
+                pass
+            elif _alt_hash(samples[slot]) == sha:
+                alt = True
+            else:
+                wrong = True
+        if alt and not wrong:
+            stats["alt_hash_modules"] += 1
+            continue
+        if not wrong:
+            continue
+        stats["wrong_modules"] += 1
+        if not apply:
+            continue
+        old_shas = set(stored.values())
+        db.execute("DELETE FROM occurrences WHERE mod_sha=?",
+                   (mod_sha,))
+        db.execute("DELETE FROM mods WHERE mod_sha=?", (mod_sha,))
+        for sha in old_shas:
+            if db.execute(
+                    "SELECT 1 FROM occurrences WHERE sample_sha=?",
+                    (sha,)).fetchone():
+                continue
+            stats["orphan_samples"] += 1
+            for table, col in (
+                    ("transcripts", "sample_sha"),
+                    ("labels", "sample_sha"),
+                    ("groups", "sample_sha"),
+                    ("speech_sweep", "sample_sha"),
+                    ("rescue_transcripts", "sample_sha")):
+                db.execute(
+                    f"DELETE FROM {table} WHERE {col}=?", (sha,))
+            db.execute(
+                "DELETE FROM reversed_pairs "
+                "WHERE sha_a=? OR sha_b=?", (sha, sha))
+            db.execute("DELETE FROM samples WHERE sha256=?",
+                       (sha,))
+        db.execute(
+            "INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
+            (mod_sha, path, song_name))
+        for slot, sample in enumerate(samples):
+            if sample["length"] == 0 or len(sample["data"]) == 0:
+                continue
+            sha, reversed_sha = _sample_hashes(sample)
+            if not db.execute(
+                    "SELECT 1 FROM samples WHERE sha256=?",
+                    (sha,)).fetchone():
+                audio = unlooped(sample["data"],
+                                 sample["loop_start"],
+                                 sample["loop_len"])
+                rate = int(sample.get("rate") or NOMINAL_RATE)
+                raw = (sample.get("hash_bytes")
+                       or sample["data"].astype(np.int8).tobytes())
+                db.execute(
+                    "INSERT INTO samples (sha256, waveform_fp, "
+                    "n_bytes, n_samples, loop_start, loop_len, "
+                    "wav_path, rate, reversed_sha256) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (sha, pack_waveform_fp(
+                        waveform_fingerprint(audio, src_rate=rate)),
+                     len(raw), len(audio), sample["loop_start"],
+                     sample["loop_len"], None, rate, reversed_sha))
+            db.execute(
+                "INSERT OR IGNORE INTO occurrences "
+                "VALUES (NULL,?,?,?,?,?)",
+                (sha, mod_sha, slot, sample["name"],
+                 sample["volume"]))
+        _commit_with_retry(db)
+        stats["repaired"] += 1
+    return stats
+
+
+def main_repair(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py repair",
+        description="Repair wrong-audio modules (dry-run "
+                    "unless --apply).")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--limit", type=int, default=0)
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    print(json.dumps(repair(db, apply=args.apply,
+                            limit=args.limit), indent=2))
+    db.close()
+    return 0
+
+
 def main_audit(argv):
     ap = argparse.ArgumentParser(
         prog="mod-sample-db.py audit",
@@ -5378,6 +5512,8 @@ def main(argv=None):
         return main_sweep(argv[1:])
     if argv and argv[0] == "rescue":
         return main_rescue(argv[1:])
+    if argv and argv[0] == "repair":
+        return main_repair(argv[1:])
     if argv and argv[0] == "backfill":
         return main_backfill(argv[1:])
     if argv and argv[0] == "rate-sweep":
