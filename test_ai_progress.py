@@ -30,7 +30,7 @@ def check(label, cond):
 
 def seed_db(path, n=3):
     db = msdb.connect_db(path)
-    db.execute("INSERT INTO mods VALUES ('modsha','/mods/song.mod','song',0)")
+    db.execute("INSERT INTO mods VALUES ('modsha','/mods/song.mod','song',0,NULL)")
     shas = []
     for i in range(n):
         sha = hashlib.sha256(f"sample-{i}".encode()).hexdigest()
@@ -141,7 +141,7 @@ def main():
         holder = sqlite3.connect(lock_db, check_same_thread=False)
         holder.execute("BEGIN EXCLUSIVE")
         holder.execute(
-            "INSERT INTO mods VALUES ('x','p','s',0)")
+            "INSERT INTO mods VALUES ('x','p','s',0,NULL)")
         writer = sqlite3.connect(lock_db, timeout=0)
         payload = {"model": "test", "language": "en",
                    "text": "hello", "confidence": 0.9,

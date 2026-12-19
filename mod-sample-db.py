@@ -1621,7 +1621,8 @@ def write_wav(path, data, rate=int(NOMINAL_RATE)):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mods(
-  mod_sha TEXT PRIMARY KEY, path TEXT, song_name TEXT, scanned_at REAL);
+  mod_sha TEXT PRIMARY KEY, path TEXT, song_name TEXT, scanned_at REAL,
+  magic TEXT);
 CREATE TABLE IF NOT EXISTS file_index(
   path TEXT PRIMARY KEY, mod_sha TEXT, size INT, mtime REAL);
 -- file_index is a restart memo, not the record of truth: for a
@@ -1764,6 +1765,10 @@ def _migrate_schema(db):
         "CREATE INDEX IF NOT EXISTS occurrences_mod_sha "
         "ON occurrences(mod_sha)")
     db.commit()
+    cols = [r[1] for r in db.execute("PRAGMA table_info(mods)")]
+    if cols and "magic" not in cols:
+        db.execute("ALTER TABLE mods ADD COLUMN magic TEXT")
+        db.commit()
     cols = [r[1] for r in db.execute("PRAGMA table_info(transcripts)")]
     for col, decl in (("vad", "INT"), ("temperature", "REAL"),
                       ("beam_size", "INT")):
@@ -4690,8 +4695,13 @@ def scan(root, db_path, out_dir, do_transcribe=False, do_classify=False,
                                 (sha, label_model, label, score))
         # Insert phase: one short transaction holding only the
         # INSERTs, so the write lock is held for milliseconds.
-        _db_execute("INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
-                    (mod_sha, path, song_name))
+        _magic = (_data[1080:1084].decode("latin-1")
+                  if _data and len(_data) >= 1084
+                  and _mod_magic_channels(_data[1080:1084])
+                  else None)
+        _db_execute(
+            "INSERT INTO mods VALUES (?,?,?,strftime('%s','now'),?)",
+            (mod_sha, path, song_name, _magic))
         _db_execute("DELETE FROM failed_modules WHERE mod_sha=?",
                     (mod_sha,))
         stats["mods"] += 1
@@ -5454,9 +5464,17 @@ def repair(db, apply=False, limit=0):
                 "WHERE sha_a=? OR sha_b=?", (sha, sha))
             db.execute("DELETE FROM samples WHERE sha256=?",
                        (sha,))
+        try:
+            _data, _inner = _read_expanded(path)
+            _magic = (_data[1080:1084].decode("latin-1")
+                      if len(_data) >= 1084
+                      and _mod_magic_channels(_data[1080:1084])
+                      else None)
+        except Exception:  # noqa: BLE001
+            _magic = None
         db.execute(
-            "INSERT INTO mods VALUES (?,?,?,strftime('%s','now'))",
-            (mod_sha, path, song_name))
+            "INSERT INTO mods VALUES (?,?,?,strftime('%s','now'),?)",
+            (mod_sha, path, song_name, _magic))
         for slot, sample in enumerate(samples):
             if sample["length"] == 0 or len(sample["data"]) == 0:
                 continue

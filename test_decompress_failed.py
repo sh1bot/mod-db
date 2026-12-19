@@ -176,7 +176,7 @@ def main():
     db.execute("INSERT INTO failed_modules VALUES (?,?,?,?,0)",
                (hashlib.sha256(b"not a module" * 50).hexdigest(),
                 bad_path, "old failure", None))
-    db.execute("INSERT INTO mods VALUES (?,?,?,0)",
+    db.execute("INSERT INTO mods VALUES (?,?,?,0,NULL)",
                (hashlib.sha256(mod_a).hexdigest(), good_path, "alpha"))
     db.commit()
     db.close()
