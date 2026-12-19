@@ -4863,6 +4863,126 @@ def main_rate_sweep(argv):
     return 0
 
 
+def _alt_hash(sample):
+    """Hash of the same audio in the other representation.
+
+    Native MOD samples hash as int8 bytes; libxmp/trackmod
+    samples hash as 16-bit quantised PCM.  A stored row from
+    the other parser for identical audio carries this hash.
+    """
+    data = sample["data"]
+    if sample.get("hash_bytes"):
+        return hashlib.sha256(
+            data.astype(np.int8).tobytes()).hexdigest()
+    pcm = np.clip(data / 128.0, -1.0, 1.0)
+    return hashlib.sha256(
+        np.round(pcm * 32767).astype(np.int16).tobytes()
+    ).hexdigest()
+
+
+def audit(db_path, limit=0, examples=10):
+    """Read-only reparse-and-compare audit.
+
+    Reparses every module with the current parser and compares
+    per-slot hashes against occurrences: exact match,
+    same-audio-different-hash (other parser representation),
+    or wrong audio (e.g. multichannel MODs scanned before the
+    pattern-size fix).  Reports module/slot counts and the
+    transcripts/labels attached to wrong-audio samples.
+    """
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    mods = db.execute(
+        "SELECT mod_sha, path FROM mods ORDER BY path").fetchall()
+    if limit:
+        mods = mods[:limit]
+    cats = {"exact": 0, "alt_hash": 0, "wrong": 0,
+            "missing": 0, "unparseable": 0}
+    mod_cats = {"exact": 0, "alt_hash": 0, "wrong": 0,
+                "unparseable": 0}
+    wrong_shas = set()
+    alt_shas = set()
+    wrong_examples = []
+    for mod_sha, path in progress(
+            mods, lambda p: f"[{p.i}/{p.total}] audit "
+                            f"{p.percent:.0f}% {p.throughput:.1f}/s "
+                            f"ETA {p.eta_mmss}"):
+        stored = dict(db.execute(
+            "SELECT slot, sample_sha FROM occurrences "
+            "WHERE mod_sha=?", (mod_sha,)).fetchall())
+        try:
+            _name, samples = _parse_module(path)
+        except Exception:  # noqa: BLE001 - count and move on
+            mod_cats["unparseable"] += 1
+            cats["unparseable"] += len(stored)
+            continue
+        mod_wrong = mod_alt = False
+        for slot, sha in stored.items():
+            if slot >= len(samples) or samples[slot]["length"] == 0:
+                cats["missing"] += 1
+                mod_wrong = True
+                continue
+            sample = samples[slot]
+            if _sample_hashes(sample)[0] == sha:
+                cats["exact"] += 1
+            elif _alt_hash(sample) == sha:
+                cats["alt_hash"] += 1
+                alt_shas.add(sha)
+                mod_alt = True
+            else:
+                cats["wrong"] += 1
+                wrong_shas.add(sha)
+                mod_wrong = True
+                if len(wrong_examples) < examples:
+                    wrong_examples.append((path, slot))
+        if mod_wrong:
+            mod_cats["wrong"] += 1
+        elif mod_alt:
+            mod_cats["alt_hash"] += 1
+        else:
+            mod_cats["exact"] += 1
+    def attached(shas):
+        if not shas:
+            return 0, 0
+        marks = ",".join("?" * len(shas))
+        t = db.execute(
+            f"SELECT COUNT(*) FROM transcripts "
+            f"WHERE sample_sha IN ({marks})",
+            tuple(shas)).fetchone()[0]
+        l = db.execute(
+            f"SELECT COUNT(DISTINCT sample_sha) FROM labels "
+            f"WHERE sample_sha IN ({marks})",
+            tuple(shas)).fetchone()[0]
+        return t, l
+    wrong_t, wrong_l = attached(wrong_shas)
+    alt_t, alt_l = attached(alt_shas)
+    db.close()
+    return {"modules": mod_cats, "slots": cats,
+            "wrong_samples": len(wrong_shas),
+            "wrong_transcripts": wrong_t,
+            "wrong_labelled": wrong_l,
+            "alt_hash_samples": len(alt_shas),
+            "alt_hash_transcripts": alt_t,
+            "alt_hash_labelled": alt_l,
+            "wrong_examples": wrong_examples}
+
+
+def main_audit(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py audit",
+        description="Read-only reparse-and-compare audit: "
+                    "reparse every module with the current "
+                    "parser and compare per-slot sample hashes "
+                    "against the DB (exact / same audio other "
+                    "hash / wrong audio).")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--examples", type=int, default=10)
+    args = ap.parse_args(argv)
+    print(json.dumps(audit(args.db, limit=args.limit,
+                           examples=args.examples), indent=2))
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "search":
@@ -4875,6 +4995,8 @@ def main(argv=None):
         return main_reversed(argv[1:])
     if argv and argv[0] == "periods":
         return main_periods(argv[1:])
+    if argv and argv[0] == "audit":
+        return main_audit(argv[1:])
     if argv and argv[0] == "backfill":
         return main_backfill(argv[1:])
     if argv and argv[0] == "rate-sweep":

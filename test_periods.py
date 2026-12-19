@@ -2,6 +2,8 @@
 """Tests for MOD pattern-period aggregation."""
 import importlib.util
 import os
+import hashlib
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -189,6 +191,32 @@ _name, samples = msdb.parse_mod_bytes(data)
 check("FA08 sample bytes at 1088 header",
       list(samples[0]["data"].astype(int)) == list(range(16)))
 check("FA08 periods", msdb.mod_pattern_periods(data) == {0: {678: 1}})
+
+# audit: exact / alt-hash / wrong classification
+with tempfile.TemporaryDirectory() as td:
+    mod_path = os.path.join(td, "song.mod")
+    with open(mod_path, "wb") as f:
+        f.write(make_mod({(0, 0, 0): (1, 678)}))
+    db_path = os.path.join(td, "mods.db")
+    msdb.scan(td, db_path, None, write_audio=False, no_group=True)
+    result = msdb.audit(db_path)
+    check("audit exact", result["slots"]["exact"] == 1
+          and result["slots"]["wrong"] == 0)
+    # tamper: stored sha becomes alt-hash, then wrong
+    _name, samples = msdb.parse_mod(mod_path)
+    alt = msdb._alt_hash(samples[0])
+    db = sqlite3.connect(db_path)
+    db.execute("UPDATE occurrences SET sample_sha=?", (alt,))
+    db.commit(); db.close()
+    result = msdb.audit(db_path)
+    check("audit alt-hash", result["slots"]["alt_hash"] == 1)
+    db = sqlite3.connect(db_path)
+    db.execute("UPDATE occurrences SET sample_sha=?",
+               (hashlib.sha256(b"garbage").hexdigest(),))
+    db.commit(); db.close()
+    result = msdb.audit(db_path)
+    check("audit wrong", result["slots"]["wrong"] == 1
+          and result["wrong_samples"] == 1)
 
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
