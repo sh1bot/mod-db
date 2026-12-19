@@ -1588,20 +1588,23 @@ def progress(iterable, format_fn, *, min_interval=0.5, stream=None):
     t0 = time.monotonic()
     i = 0
     last = None
+    def emit(text):
+        stream.write("\r\x1b[2K" + text)
+        stream.flush()
+
     try:
         nextoutput = t0 + min_interval
         for r in iterable:
             i += 1
             now = time.monotonic()
             if now >= nextoutput:
-                stream.write("\r" + format_fn(Progress(i, total, r, t0)))
-                stream.flush()
+                emit(format_fn(Progress(i, total, r, t0)))
                 nextoutput = now + min_interval
             last = r
             yield r
     finally:
         if i:
-            stream.write("\r" + format_fn(Progress(i, total, last, t0)))
+            emit(format_fn(Progress(i, total, last, t0)))
             stream.write("\n")
             stream.flush()
 
