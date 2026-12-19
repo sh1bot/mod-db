@@ -1760,6 +1760,10 @@ def _migrate_schema(db):
             "CREATE INDEX IF NOT EXISTS samples_reversed_sha "
             "ON samples(reversed_sha256)")
         db.commit()
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS occurrences_mod_sha "
+        "ON occurrences(mod_sha)")
+    db.commit()
     cols = [r[1] for r in db.execute("PRAGMA table_info(transcripts)")]
     for col, decl in (("vad", "INT"), ("temperature", "REAL"),
                       ("beam_size", "INT")):
@@ -2398,6 +2402,10 @@ def _pending_shas(db, kind, force=False, label_model=None,
                      " OR s.sha256 NOT IN (SELECT sample_sha FROM labels "
                      "WHERE model=?))")
             params = (label_model, label_model)
+    # Most fruitful modules first: phrase-length samples and
+    # voice-hint names score, computed once per module via
+    # GROUP BY (a correlated subquery per pending sample was
+    # quadratic).  Module grouping preserved for extraction.
     return [(r[0], bool(r[1]), bool(r[2]), r[3], r[4], r[5], r[6])
             for r in db.execute(
         f"SELECT {cols} FROM samples s "
@@ -2405,20 +2413,17 @@ def _pending_shas(db, kind, force=False, label_model=None,
         "           GROUP BY sample_sha) f ON f.sample_sha = s.sha256 "
         "LEFT JOIN occurrences o ON o.id = f.fid "
         "LEFT JOIN mods m ON m.mod_sha = o.mod_sha "
-        # Most fruitful modules first: phrase-length samples
-        # and voice-hint names score, so stopping early (GPU
-        # fatigue) leaves the long tail, not the good stuff.
-        # Module grouping preserved for extraction cache.
-        f"WHERE {where} ORDER BY ("
-        "SELECT COALESCE(SUM("
+        "LEFT JOIN (SELECT o2.mod_sha AS ms, SUM("
         "  (s2.n_samples BETWEEN 4143 AND 82870) * 2"
         "  + (LOWER(o2.sample_name) LIKE '%voice%'"
         "     OR LOWER(o2.sample_name) LIKE '%vox%'"
         "     OR LOWER(o2.sample_name) LIKE '%speech%'"
         "     OR LOWER(o2.sample_name) LIKE '%talk%') * 3"
-        "), 0) FROM occurrences o2 "
+        ") AS score FROM occurrences o2 "
         "JOIN samples s2 ON s2.sha256=o2.sample_sha "
-        "WHERE o2.mod_sha=m.mod_sha) DESC, m.path, s.sha256",
+        "GROUP BY o2.mod_sha) sc ON sc.ms = m.mod_sha "
+        f"WHERE {where} "
+        "ORDER BY COALESCE(sc.score, 0) DESC, m.path, s.sha256",
         params).fetchall()]
 
 
@@ -5161,13 +5166,24 @@ def classify_sweep(db, limit=0, force=False,
     nomination.  Scores rank candidates, never gate.
     """
     from collections import OrderedDict
+    # Fruitful modules first, samples grouped by first-
+    # occurrence module so extraction cache locality holds.
     rows = db.execute(
         "SELECT s.sha256 FROM samples s "
         "LEFT JOIN speech_sweep w ON w.sample_sha=s.sha256 "
+        "LEFT JOIN (SELECT sample_sha, MIN(id) AS fid "
+        "           FROM occurrences GROUP BY sample_sha) f "
+        "ON f.sample_sha=s.sha256 "
+        "LEFT JOIN occurrences o ON o.id=f.fid "
+        "LEFT JOIN mods m ON m.mod_sha=o.mod_sha "
+        "LEFT JOIN (SELECT o2.mod_sha AS ms, COUNT(*) AS score "
+        "           FROM occurrences o2 "
+        "           JOIN samples s2 ON s2.sha256=o2.sample_sha "
+        "           WHERE s2.n_samples BETWEEN 4143 AND 82870 "
+        "           GROUP BY o2.mod_sha) sc ON sc.ms=m.mod_sha "
         "WHERE s.n_samples BETWEEN ? AND ? "
         + ("" if force else "AND w.sample_sha IS NULL ")
-        + "ORDER BY (SELECT COUNT(*) FROM occurrences o "
-          "WHERE o.sample_sha=s.sha256) DESC, s.sha256",
+        + "ORDER BY COALESCE(sc.score, 0) DESC, m.path, s.sha256",
         (int(0.5 * NOMINAL_RATE), int(10 * NOMINAL_RATE))
     ).fetchall()
     if limit:
