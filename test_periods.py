@@ -248,5 +248,52 @@ with tempfile.TemporaryDirectory() as td:
     check("packed cosine preserved",
           float(msdb.unpack_waveform_fp(blob2) @ vec) > 0.999)
 
+# sweep features + rescue attestation (stubbed models)
+curve = [(0.35, "Music", 0.05), (0.5, "Speech", 0.4),
+         (0.71, "Speech", 0.8), (1.0, "Speech", 0.6),
+         (1.41, "Music", 0.1), (2.0, "Speech", 0.5),
+         (2.8, "Music", 0.05)]
+consensus, peak, second, neigh = msdb._sweep_features(curve)
+check("sweep consensus/peak/second",
+      consensus == "Speech" and peak == (0.8, 0.71)
+      and second == (0.5, 2.0))
+
+with tempfile.TemporaryDirectory() as td:
+    mod_path = os.path.join(td, "song.mod")
+    with open(mod_path, "wb") as f:
+        f.write(make_mod({(0, 0, 0): (1, 678)}))
+    db_path = os.path.join(td, "mods.db")
+    msdb.scan(td, db_path, None, write_audio=False, no_group=True)
+    db = msdb.connect_db(db_path)
+    sha = db.execute("SELECT sha256 FROM samples").fetchone()[0]
+    db.execute("UPDATE samples SET n_samples=20000")
+    db.commit()
+    orig_classify = msdb.classify_audio
+    msdb.classify_audio = lambda audio, rate, include_speech=False: [
+        ("Speech", 0.8), ("Male speech, man speaking", 0.7)]
+    try:
+        done, skipped = msdb.classify_sweep(db)
+    finally:
+        msdb.classify_audio = orig_classify
+    row = db.execute(
+        "SELECT consensus_label, peak_score FROM speech_sweep"
+    ).fetchone()
+    check("classify-sweep stores consensus/peak",
+          done == 1 and row == ("Speech", 0.8))
+    orig_transcribe = msdb.transcribe_audio
+    msdb.transcribe_audio = lambda audio, rate, temperature=0: {
+        "text": "It began in Africa.", "model": "stub"}
+    try:
+        done, skipped, attested = msdb.rescue_transcribe(db)
+    finally:
+        msdb.transcribe_audio = orig_transcribe
+    row = db.execute(
+        "SELECT text, attestations FROM rescue_transcripts"
+    ).fetchone()
+    check("rescue attests repeated text",
+          attested == 1 and row[0] == "It began in Africa."
+          and row[1] >= 2)
+    db.close()
+
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)

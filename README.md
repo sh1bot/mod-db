@@ -553,6 +553,8 @@ python3 mod-sample-db.py transcribe --db mods.db [--limit 50] [--force]
 python3 mod-sample-db.py classify --db mods.db [--limit 50] [--force] [--model pann|clap]
 python3 mod-sample-db.py classify --db mods.db --dominant-rate
 python3 mod-sample-db.py convert-fingerprints --db mods.db --vacuum
+python3 mod-sample-db.py classify-sweep --db mods.db
+python3 mod-sample-db.py rescue --db mods.db
 python3 mod-sample-db.py audit --db mods.db  # read-only reparse-and-compare
 python3 mod-sample-db.py both --db mods.db [--limit 50] [--force] [--classify-model pann|clap]
 ```

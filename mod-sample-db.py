@@ -1656,6 +1656,14 @@ CREATE TABLE IF NOT EXISTS transcripts(
 CREATE TABLE IF NOT EXISTS labels(
   sample_sha TEXT, model TEXT, label TEXT, score REAL,
   PRIMARY KEY(sample_sha, model, label));
+CREATE TABLE IF NOT EXISTS speech_sweep(
+  sample_sha TEXT PRIMARY KEY, consensus_label TEXT,
+  peak_score REAL, peak_factor REAL,
+  second_score REAL, second_factor REAL,
+  neighbour_mean REAL, curve TEXT);
+CREATE TABLE IF NOT EXISTS rescue_transcripts(
+  sample_sha TEXT PRIMARY KEY, text TEXT, factor REAL,
+  attestations INT, model TEXT);
 CREATE TABLE IF NOT EXISTS groups(
   sample_sha TEXT PRIMARY KEY, group_id TEXT);
 -- Modules no parser could read, keyed by the same expanded-bytes
@@ -2397,7 +2405,20 @@ def _pending_shas(db, kind, force=False, label_model=None,
         "           GROUP BY sample_sha) f ON f.sample_sha = s.sha256 "
         "LEFT JOIN occurrences o ON o.id = f.fid "
         "LEFT JOIN mods m ON m.mod_sha = o.mod_sha "
-        f"WHERE {where} ORDER BY m.path, s.sha256",
+        # Most fruitful modules first: phrase-length samples
+        # and voice-hint names score, so stopping early (GPU
+        # fatigue) leaves the long tail, not the good stuff.
+        # Module grouping preserved for extraction cache.
+        f"WHERE {where} ORDER BY ("
+        "SELECT COALESCE(SUM("
+        "  (s2.n_samples BETWEEN 4143 AND 82870) * 2"
+        "  + (LOWER(o2.sample_name) LIKE '%voice%'"
+        "     OR LOWER(o2.sample_name) LIKE '%vox%'"
+        "     OR LOWER(o2.sample_name) LIKE '%speech%'"
+        "     OR LOWER(o2.sample_name) LIKE '%talk%') * 3"
+        "), 0) FROM occurrences o2 "
+        "JOIN samples s2 ON s2.sha256=o2.sample_sha "
+        "WHERE o2.mod_sha=m.mod_sha) DESC, m.path, s.sha256",
         params).fetchall()]
 
 
@@ -5102,6 +5123,201 @@ def main_convert(argv):
     return 0
 
 
+SWEEP_FACTORS = (0.35, 0.5, 0.71, 1.0, 1.41, 2.0, 2.8)
+STAPLE_TEXTS = {"you", "thank you", "thanks", "oh", "bye",
+                "gracias", "we'll be right back"}
+
+
+def _sweep_features(curve):
+    """(consensus_label, peak, second, neighbour_mean).
+
+    curve: [(factor, top_label, speech_max)].  Consensus is
+    the modal top label across rates (type identification);
+    peak/second are speech-score maxima separated by at
+    least two steps (rate nomination, bimodal-aware).
+    """
+    from collections import Counter
+    consensus = Counter(c[1] for c in curve).most_common(1)[0][0]
+    order = sorted(range(len(curve)),
+                   key=lambda i: -curve[i][2])
+    peak_i = order[0]
+    second_i = next((i for i in order[1:]
+                     if abs(i - peak_i) >= 2), None)
+    neigh = [curve[i][2] for i in (peak_i - 1, peak_i, peak_i + 1)
+             if 0 <= i < len(curve)]
+    return (consensus,
+            (curve[peak_i][2], curve[peak_i][0]),
+            (curve[second_i][2], curve[second_i][0])
+            if second_i is not None else (None, None),
+            sum(neigh) / len(neigh))
+
+
+def classify_sweep(db, limit=0, force=False,
+                   factors=SWEEP_FACTORS):
+    """PANNs rate sweep over phrase-length samples.
+
+    Absolute factors relative to nominal rate; consensus
+    label = type, speech peak = transcription-rate
+    nomination.  Scores rank candidates, never gate.
+    """
+    from collections import OrderedDict
+    rows = db.execute(
+        "SELECT s.sha256 FROM samples s "
+        "LEFT JOIN speech_sweep w ON w.sample_sha=s.sha256 "
+        "WHERE s.n_samples BETWEEN ? AND ? "
+        + ("" if force else "AND w.sample_sha IS NULL ")
+        + "ORDER BY (SELECT COUNT(*) FROM occurrences o "
+          "WHERE o.sample_sha=s.sha256) DESC, s.sha256",
+        (int(0.5 * NOMINAL_RATE), int(10 * NOMINAL_RATE))
+    ).fetchall()
+    if limit:
+        rows = rows[:limit]
+    cache = OrderedDict()
+    done = skipped = 0
+    for (sha,) in progress(
+            rows, lambda p: f"[{p.i}/{p.total}] sweep "
+                            f"{p.percent:.0f}% {p.throughput:.1f}/s "
+                            f"ETA {p.eta_mmss}"):
+        extracted = _extract_sample_audio(db, sha, cache)
+        if extracted is None:
+            skipped += 1
+            continue
+        audio, rate = extracted
+        curve = []
+        for factor in factors:
+            labels = classify_audio(
+                audio, int(rate * factor), include_speech=True)
+            if not labels:
+                curve = None
+                break
+            speech = max((score for label, score in labels
+                          if label in PANNS_SPEECH_LABELS),
+                         default=0.0)
+            curve.append((factor, labels[0][0], speech))
+        if not curve:
+            skipped += 1
+            continue
+        consensus, peak, second, neigh = _sweep_features(curve)
+        db.execute(
+            "INSERT OR REPLACE INTO speech_sweep VALUES "
+            "(?,?,?,?,?,?,?,?)",
+            (sha, consensus, peak[0], peak[1], second[0],
+             second[1], neigh, json.dumps(curve)))
+        _commit_with_retry(db)
+        done += 1
+    return done, skipped
+
+
+def _normalise_text(text):
+    return " ".join(
+        "".join(ch for ch in text.lower()
+                if ch.isalnum() or ch.isspace()).split())
+
+
+def rescue_transcribe(db, limit=0, min_peak=0.3,
+                      temperature=0):
+    """Attested transcription of sweep-nominated candidates.
+
+    Whisper at peak factor x {0.84, 1, 1.19} (plus second
+    peak neighbourhood when bimodal-qualifying); text that
+    attests at >=2 rates and is not a staple is stored in
+    rescue_transcripts with its factor.  Nominal transcripts
+    are never overwritten.
+    """
+    from collections import Counter, OrderedDict
+    rows = db.execute(
+        "SELECT w.sample_sha, w.peak_factor, w.second_score, "
+        "w.second_factor FROM speech_sweep w "
+        "LEFT JOIN rescue_transcripts r "
+        "ON r.sample_sha=w.sample_sha "
+        "WHERE w.peak_score>=? AND r.sample_sha IS NULL "
+        "ORDER BY w.peak_score DESC", (min_peak,)).fetchall()
+    if limit:
+        rows = rows[:limit]
+    cache = OrderedDict()
+    done = skipped = attested = 0
+    for sha, peak_factor, second_score, second_factor in progress(
+            rows, lambda p: f"[{p.i}/{p.total}] rescue "
+                            f"{p.percent:.0f}% {p.throughput:.2f}/s "
+                            f"ETA {p.eta_mmss}"):
+        extracted = _extract_sample_audio(db, sha, cache)
+        if extracted is None:
+            skipped += 1
+            continue
+        audio, rate = extracted
+        centres = [peak_factor]
+        if second_score and second_score >= 0.2 and second_factor:
+            centres.append(second_factor)
+        texts = []
+        for centre in centres:
+            for mult in (0.84, 1.0, 1.19):
+                factor = centre * mult
+                result = transcribe_audio(
+                    audio, int(rate * factor),
+                    temperature=temperature)
+                if result and result["text"].strip():
+                    texts.append((factor, result["text"].strip(),
+                                  result["model"]))
+        counts = Counter(_normalise_text(t) for _f, t, _m in texts)
+        best = None
+        for factor, text, model in texts:
+            norm = _normalise_text(text)
+            if counts[norm] >= 2 and norm not in STAPLE_TEXTS:
+                if best is None or counts[norm] > best[2]:
+                    best = (text, factor, counts[norm], model)
+        if best:
+            db.execute(
+                "INSERT OR REPLACE INTO rescue_transcripts "
+                "VALUES (?,?,?,?,?)",
+                (sha, best[0], best[1], best[2], best[3]))
+            attested += 1
+        else:
+            db.execute(
+                "INSERT OR REPLACE INTO rescue_transcripts "
+                "VALUES (?,?,?,?,?)", (sha, "", peak_factor, 0, None))
+        _commit_with_retry(db)
+        done += 1
+    return done, skipped, attested
+
+
+def main_sweep(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py classify-sweep",
+        description="PANNs rate sweep: consensus label for "
+                    "type, speech peak for transcription-rate "
+                    "nomination.  Ranking only, never a gate.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    done, skipped = classify_sweep(db, limit=args.limit,
+                                   force=args.force)
+    db.close()
+    print(json.dumps({"done": done, "skipped": skipped}, indent=2))
+    return 0
+
+
+def main_rescue(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py rescue",
+        description="Attested Whisper transcription of "
+                    "sweep-nominated speech candidates.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--min-peak", type=float, default=0.3)
+    ap.add_argument("--temperature", type=float, default=0)
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    done, skipped, attested = rescue_transcribe(
+        db, limit=args.limit, min_peak=args.min_peak,
+        temperature=args.temperature)
+    db.close()
+    print(json.dumps({"done": done, "skipped": skipped,
+                      "attested": attested}, indent=2))
+    return 0
+
+
 def main_audit(argv):
     ap = argparse.ArgumentParser(
         prog="mod-sample-db.py audit",
@@ -5142,6 +5358,10 @@ def main(argv=None):
         return main_audit(argv[1:])
     if argv and argv[0] == "convert-fingerprints":
         return main_convert(argv[1:])
+    if argv and argv[0] == "classify-sweep":
+        return main_sweep(argv[1:])
+    if argv and argv[0] == "rescue":
+        return main_rescue(argv[1:])
     if argv and argv[0] == "backfill":
         return main_backfill(argv[1:])
     if argv and argv[0] == "rate-sweep":
