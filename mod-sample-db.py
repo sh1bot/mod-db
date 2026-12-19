@@ -4951,13 +4951,30 @@ def _audit_suspect(path):
     identically and can only audit exact.
     """
     name = os.path.basename(path).lower()
-    for suffix in (".gz", ".zip", ".bz2", ".xz", ".zst", ".zz"):
-        if name.endswith(suffix):
-            name = name[:-len(suffix)]
-            break
+    stripped = True
+    while stripped:
+        stripped = False
+        for suffix in (".gz", ".zip", ".bz2", ".xz", ".zst", ".zz"):
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
+                stripped = True
     if not (name.endswith((".mod", ".mdz"))
             or name.startswith("mod.")):
-        return False
+        # Archive-wrapped module: scan dispatched on the inner
+        # name, so expand and judge that.
+        try:
+            data, inner = _read_expanded(path)
+        except Exception:  # noqa: BLE001
+            return False
+        inner = inner.lower()
+        if not (inner.endswith((".mod", ".mdz"))
+                or inner.startswith("mod.")):
+            return False
+        magic = data[1080:1084]
+        channels = _mod_magic_channels(magic)
+        if channels:
+            return channels != 4 or magic not in _OLD_MAGICS_31
+        return not _looks_like_15_sample_mod(data)
     try:
         with open(path, "rb") as f:
             head = f.read(1088)
@@ -5358,7 +5375,10 @@ def repair(db, apply=False, limit=0):
     mods = db.execute(
         "SELECT mod_sha, path FROM mods WHERE "
         "lower(path) LIKE '%.mod%' OR lower(path) LIKE '%.mdz%' "
-        "OR lower(path) LIKE '%/mod.%' ORDER BY path").fetchall()
+        "OR lower(path) LIKE '%/mod.%' "
+        "OR lower(path) LIKE '%.zip%' OR lower(path) LIKE '%.gz%' "
+        "OR lower(path) LIKE '%.bz2%' OR lower(path) LIKE '%.xz%' "
+        "OR lower(path) LIKE '%.zst%' ORDER BY path").fetchall()
     if limit:
         mods = mods[:limit]
     stats = {"wrong_modules": 0, "repaired": 0,
@@ -5400,18 +5420,26 @@ def repair(db, apply=False, limit=0):
         db.execute("DELETE FROM occurrences WHERE mod_sha=?",
                    (mod_sha,))
         db.execute("DELETE FROM mods WHERE mod_sha=?", (mod_sha,))
+        db.execute("DELETE FROM period_modules WHERE mod_sha=?",
+                   (mod_sha,))
         for sha in old_shas:
             if db.execute(
                     "SELECT 1 FROM occurrences WHERE sample_sha=?",
                     (sha,)).fetchone():
                 continue
             stats["orphan_samples"] += 1
+            wav = db.execute(
+                "SELECT wav_path FROM samples WHERE sha256=?",
+                (sha,)).fetchone()
+            if wav and wav[0] and os.path.exists(wav[0]):
+                os.remove(wav[0])
             for table, col in (
                     ("transcripts", "sample_sha"),
                     ("labels", "sample_sha"),
                     ("groups", "sample_sha"),
                     ("speech_sweep", "sample_sha"),
-                    ("rescue_transcripts", "sample_sha")):
+                    ("rescue_transcripts", "sample_sha"),
+                    ("sample_periods", "sample_sha")):
                 db.execute(
                     f"DELETE FROM {table} WHERE {col}=?", (sha,))
             db.execute(
