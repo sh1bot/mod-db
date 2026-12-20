@@ -5380,15 +5380,19 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
         rows = rows[:limit]
     cache = OrderedDict()
     done = skipped = attested = 0
+    hits = {"attested": 0, "last": ""}
     for sha, peak_factor, second_score, second_factor in progress(
             rows, lambda p: f"[{p.i}/{p.total}] rescue "
+                            f"attested={hits['attested']} "
                             f"{p.percent:.0f}% {p.throughput:.2f}/s "
-                            f"ETA {p.eta_mmss}"):
+                            f"ETA {p.eta_mmss} {hits['last'][:40]!r}"):
         extracted = _extract_sample_audio(db, sha, cache)
         if extracted is None:
             skipped += 1
             continue
         audio, rate = extracted
+        if not rate or rate <= 0:
+            rate = NOMINAL_RATE
         centres = [peak_factor]
         if second_score and second_score >= 0.2 and second_factor:
             centres.append(second_factor)
@@ -5415,6 +5419,8 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
                 "VALUES (?,?,?,?,?)",
                 (sha, best[0], best[1], best[2], best[3]))
             attested += 1
+            hits["attested"] += 1
+            hits["last"] = best[0]
         else:
             db.execute(
                 "INSERT OR REPLACE INTO rescue_transcripts "
