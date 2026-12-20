@@ -2021,6 +2021,7 @@ def _resample(audio, src_rate, dst_rate):
     if src_rate == dst_rate or len(audio) <= 1:
         return audio
     n_out = max(1, int(round(len(audio) * dst_rate / src_rate)))
+    n_out = min(n_out, 16000 * 60)
     return np.interp(np.linspace(0, len(audio) - 1, n_out),
                      np.arange(len(audio)), audio).astype(audio.dtype)
 
@@ -5271,6 +5272,7 @@ def classify_sweep(db, limit=0, force=False,
         "WHERE s.n_samples BETWEEN "
         "0.5*COALESCE(NULLIF(s.rate,0),8287) AND "
         "10*COALESCE(NULLIF(s.rate,0),8287) "
+        "AND s.n_samples <= 500000 "
         + ("" if force else "AND w.sample_sha IS NULL ")
         + "ORDER BY COALESCE(sc.score, 0) DESC, m.path, s.sha256",
         ()
@@ -5328,6 +5330,15 @@ def classify_sweep(db, limit=0, force=False,
         audio, rate = extracted
         if not rate or rate <= 0:
             rate = NOMINAL_RATE
+        if len(audio) > 500000:
+            skipped += 1
+            continue
+        if db_path:
+            try:
+                with open(f"{db_path}.sweep-current", "w") as _f:
+                    _f.write(sha)
+            except OSError:
+                pass
         x = _to_unit_float(audio)
         curve = []
         t = time.time()
@@ -5409,6 +5420,9 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
         audio, rate = extracted
         if not rate or rate <= 0:
             rate = NOMINAL_RATE
+        if len(audio) > 500000:
+            skipped += 1
+            continue
         centres = [peak_factor]
         if second_score and second_score >= 0.2 and second_factor:
             centres.append(second_factor)
