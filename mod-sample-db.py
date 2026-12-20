@@ -5264,21 +5264,58 @@ def classify_sweep(db, limit=0, force=False,
     cache = OrderedDict()
     done = skipped = 0
     hits = {"speech": 0, "strong": 0}
+    timing = {"extract": 0.0, "classify": 0.0, "commit": 0.0,
+              "queue_wait": 0.0}
+    db_path = db.execute("PRAGMA database_list").fetchone()[2]
+    prefetch_q = None
+    if db_path:
+        import queue as _queue
+        import threading as _threading
+        prefetch_q = _queue.Queue(maxsize=4)
+
+        def _produce():
+            pdb = connect_db(db_path)
+            pcache = OrderedDict()
+            try:
+                for (sha,) in rows:
+                    t = time.time()
+                    extracted = _extract_sample_audio(
+                        pdb, sha, pcache)
+                    timing["extract"] += time.time() - t
+                    prefetch_q.put((sha, extracted))
+            finally:
+                pdb.close()
+                prefetch_q.put(None)
+
+        _threading.Thread(target=_produce, daemon=True).start()
     for (sha,) in progress(
             rows, lambda p: f"[{p.i}/{p.total}] sweep "
                             f"speech={hits['speech']} "
                             f"strong={hits['strong']} "
                             f"{p.percent:.0f}% {p.throughput:.1f}/s "
                             f"ETA {p.eta_mmss}"):
-        extracted = _extract_sample_audio(db, sha, cache)
+        if prefetch_q is not None:
+            t = time.time()
+            item = prefetch_q.get()
+            timing["queue_wait"] += time.time() - t
+            if item is None:
+                break
+            _sha_q, extracted = item
+            assert _sha_q == sha
+        else:
+            t = time.time()
+            extracted = _extract_sample_audio(db, sha, cache)
+            timing["extract"] += time.time() - t
         if extracted is None:
             skipped += 1
             continue
         audio, rate = extracted
+        x = _to_unit_float(audio)
         curve = []
+        t = time.time()
         for factor in factors:
-            labels = classify_audio(
-                audio, int(rate * factor), include_speech=True)
+            labels = _classify_panns_float(
+                x, int(rate * factor), include_speech=True)
             if not labels:
                 curve = None
                 break
@@ -5286,6 +5323,7 @@ def classify_sweep(db, limit=0, force=False,
                           if label in PANNS_SPEECH_LABELS),
                          default=0.0)
             curve.append((factor, labels[0][0], speech))
+        timing["classify"] += time.time() - t
         if not curve:
             skipped += 1
             continue
@@ -5299,8 +5337,15 @@ def classify_sweep(db, limit=0, force=False,
             "(?,?,?,?,?,?,?,?)",
             (sha, consensus, peak[0], peak[1], second[0],
              second[1], neigh, json.dumps(curve)))
+        t = time.time()
         _commit_with_retry(db)
+        timing["commit"] += time.time() - t
         done += 1
+    print(f"sweep timing: extract={timing['extract']:.1f}s "
+          f"classify={timing['classify']:.1f}s "
+          f"commit={timing['commit']:.1f}s "
+          f"queue_wait={timing['queue_wait']:.1f}s",
+          file=sys.stderr)
     return done, skipped
 
 

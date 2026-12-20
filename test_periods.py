@@ -268,13 +268,13 @@ with tempfile.TemporaryDirectory() as td:
     sha = db.execute("SELECT sha256 FROM samples").fetchone()[0]
     db.execute("UPDATE samples SET n_samples=20000")
     db.commit()
-    orig_classify = msdb.classify_audio
-    msdb.classify_audio = lambda audio, rate, include_speech=False: [
+    orig_classify = msdb._classify_panns_float
+    msdb._classify_panns_float = lambda audio, rate, include_speech=False: [
         ("Speech", 0.8), ("Male speech, man speaking", 0.7)]
     try:
         done, skipped = msdb.classify_sweep(db)
     finally:
-        msdb.classify_audio = orig_classify
+        msdb._classify_panns_float = orig_classify
     row = db.execute(
         "SELECT consensus_label, peak_score FROM speech_sweep"
     ).fetchone()
