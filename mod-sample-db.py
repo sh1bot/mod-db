@@ -5423,7 +5423,7 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
                 (sha, best[0], best[1], best[2], best[3]))
             attested += 1
             hits["attested"] += 1
-            hits["last"] = best[0]
+            hits["last"] = f"{best[0]} @{best[1]:.2f}x"
         else:
             db.execute(
                 "INSERT OR REPLACE INTO rescue_transcripts "
