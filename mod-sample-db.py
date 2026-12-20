@@ -5296,6 +5296,12 @@ def classify_sweep(db, limit=0, force=False,
             pcache = OrderedDict()
             try:
                 for (sha,) in rows:
+                    try:
+                        with open(f"{db_path}.sweep-extracting",
+                                  "w") as _f:
+                            _f.write(sha)
+                    except OSError:
+                        pass
                     t = time.time()
                     extracted = _extract_sample_audio(
                         pdb, sha, pcache)
