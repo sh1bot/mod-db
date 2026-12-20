@@ -5310,12 +5310,15 @@ def classify_sweep(db, limit=0, force=False,
             skipped += 1
             continue
         audio, rate = extracted
+        if not rate or rate <= 0:
+            rate = NOMINAL_RATE
         x = _to_unit_float(audio)
         curve = []
         t = time.time()
         for factor in factors:
             labels = _classify_panns_float(
-                x, int(rate * factor), include_speech=True)
+                x, max(1, int(rate * factor)),
+                include_speech=True)
             if not labels:
                 curve = None
                 break
