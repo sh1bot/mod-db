@@ -2016,6 +2016,8 @@ def _resample(audio, src_rate, dst_rate):
     and a float64 array fed to a float32 model raises
     "expected scalar type Double but found Float".
     """
+    if not src_rate or src_rate <= 0:
+        src_rate = NOMINAL_RATE
     if src_rate == dst_rate or len(audio) <= 1:
         return audio
     n_out = max(1, int(round(len(audio) * dst_rate / src_rate)))
@@ -5401,7 +5403,7 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
             for mult in (0.84, 1.0, 1.19):
                 factor = centre * mult
                 result = transcribe_audio(
-                    audio, int(rate * factor),
+                    audio, max(1, int(rate * factor)),
                     temperature=temperature)
                 if result and result["text"].strip():
                     texts.append((factor, result["text"].strip(),
@@ -5410,7 +5412,8 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
         best = None
         for factor, text, model in texts:
             norm = _normalise_text(text)
-            if counts[norm] >= 2 and norm not in STAPLE_TEXTS:
+            if (norm and counts[norm] >= 2
+                    and norm not in STAPLE_TEXTS):
                 if best is None or counts[norm] > best[2]:
                     best = (text, factor, counts[norm], model)
         if best:
