@@ -3265,6 +3265,8 @@ def _read_wav_mono(path):
 _SAMPLE_COLS = """
   s.sha256, s.n_bytes, s.wav_path, g.group_id,
   t.model AS tmodel, t.language, t.text, t.confidence, t.no_speech_prob,
+  r.text AS rescue_text, r.factor AS rescue_factor,
+  r.attestations AS rescue_attestations,
   (SELECT group_concat(DISTINCT o.sample_name)
      FROM occurrences o WHERE o.sample_sha = s.sha256) AS names,
   (SELECT group_concat(DISTINCT m.song_name)
@@ -3280,6 +3282,7 @@ _SAMPLE_COLS = """
 def _row_to_hit(row):
     keys = ["sha256", "n_bytes", "wav_path", "group_id", "tmodel",
             "language", "text", "confidence", "no_speech_prob",
+            "rescue_text", "rescue_factor", "rescue_attestations",
             "names", "songs", "n_occurrences", "labels"]
     hit = dict(zip(keys, row))
     return hit
@@ -3336,6 +3339,7 @@ def _append_reversed_twins(db, hits):
                 f"SELECT {_SAMPLE_COLS} FROM samples s "
                 "LEFT JOIN transcripts t ON t.sample_sha = s.sha256 "
                 "LEFT JOIN groups g ON g.sample_sha = s.sha256 "
+                "LEFT JOIN rescue_transcripts r ON r.sample_sha = s.sha256 "
                 "WHERE s.sha256 = ?", (twin_sha,)).fetchone()
             if row is None:
                 continue
@@ -3359,6 +3363,9 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
     used here: on real MODs unrelated samples score 0.88-0.95 on it.
     """
     db = sqlite3.connect(db_path)
+    db.execute("CREATE TABLE IF NOT EXISTS rescue_transcripts "
+               "(sample_sha TEXT PRIMARY KEY, text TEXT, "
+               "factor REAL, attestations INTEGER, model TEXT)")
     if similar_sha or similar_wav:
         if similar_wav:
             audio, wav_rate = _read_wav_mono(similar_wav)
@@ -3385,6 +3392,7 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
                 f"SELECT {_SAMPLE_COLS} FROM samples s "
                 "LEFT JOIN transcripts t ON t.sample_sha = s.sha256 "
                 "LEFT JOIN groups g ON g.sample_sha = s.sha256 "
+                "LEFT JOIN rescue_transcripts r ON r.sample_sha = s.sha256 "
                 "WHERE s.sha256 = ?", (sha2,)).fetchone()
             hit = _row_to_hit(row)
             hit["similarity"] = round(score, 3)
@@ -3394,8 +3402,8 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
 
     where, params = ["1=1"], []
     if text:
-        where.append("t.text LIKE ?")
-        params.append(f"%{text}%")
+        where.append("(t.text LIKE ? OR r.text LIKE ?)")
+        params += [f"%{text}%", f"%{text}%"]
     if label:
         where.append(
             "EXISTS (SELECT 1 FROM labels l2 WHERE l2.sample_sha = s.sha256 "
@@ -3419,7 +3427,8 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
         where.append("g.group_id = ?")
         params.append(group)
     if speech_only:
-        where.append("t.text IS NOT NULL AND t.text != ''")
+        where.append("((t.text IS NOT NULL AND t.text != '') "
+                     "OR (r.text IS NOT NULL AND r.text != ''))")
     if min_confidence is not None:
         where.append("t.confidence >= ?")
         params.append(min_confidence)
@@ -3427,6 +3436,7 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
         f"SELECT {_SAMPLE_COLS} FROM samples s "
         "LEFT JOIN transcripts t ON t.sample_sha = s.sha256 "
         "LEFT JOIN groups g ON g.sample_sha = s.sha256 "
+                "LEFT JOIN rescue_transcripts r ON r.sample_sha = s.sha256 "
         f"WHERE {' AND '.join(where)} LIMIT ?", params + [limit]).fetchall()
     hits = _append_reversed_twins(db, [_row_to_hit(r) for r in rows])
     db.close()
@@ -3454,6 +3464,10 @@ def print_hits(hits, as_json=False):
         if h["text"]:
             print(f"    says: {h['text']!r} "
                   f"({h['language'] or '?'}, conf={h['confidence']})")
+        if h.get("rescue_text"):
+            print(f"    rescue: {h['rescue_text']!r} "
+                  f"@{h['rescue_factor']}x "
+                  f"attestations={h['rescue_attestations']}")
         if h["labels"]:
             print(f"    labels: {h['labels']}")
         if h["wav_path"]:
@@ -5423,7 +5437,7 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
                 (sha, best[0], best[1], best[2], best[3]))
             attested += 1
             hits["attested"] += 1
-            hits["last"] = f"{best[0]} @{best[1]:.2f}x"
+            hits["last"] = f"@{best[1]:.2f}x {best[0]}"
         else:
             db.execute(
                 "INSERT OR REPLACE INTO rescue_transcripts "
