@@ -5470,8 +5470,7 @@ def repair(db, apply=False, limit=0):
     mods = db.execute(
         "SELECT mod_sha, path FROM mods WHERE "
         "magic IS NULL OR magic NOT IN "
-        "('15ST', 'M.K.', 'M!K!', 'FLT4', '4CHN', 'M&K!', "
-        "'N.T.', 'EXO4', 'FA04', 'TDZ1') "
+        "('15ST', 'M.K.', 'M!K!', 'FLT4', '4CHN') "
         "ORDER BY path").fetchall()
     # Basename dispatch filter (path LIKE false-matches
     # ftp.modland.com): keep MOD/archive names, drop known
