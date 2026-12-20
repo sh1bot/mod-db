@@ -2041,6 +2041,7 @@ def _download_panns_checkpoint(ckpt_path, url=None):
     looks stuck, which is how this got written.
     """
     import time
+    import urllib.error
     import urllib.request
     if url is None:
         url = ("https://zenodo.org/records/3987831/files/"
@@ -3398,6 +3399,7 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
             hit = _row_to_hit(row)
             hit["similarity"] = round(score, 3)
             hits.append(hit)
+        hits = _sample_master_links(db, hits)
         db.close()
         return hits
 
@@ -3440,7 +3442,48 @@ def search_db(db_path, text=None, label=None, min_score=0.0, name=None,
                 "LEFT JOIN rescue_transcripts r ON r.sample_sha = s.sha256 "
         f"WHERE {' AND '.join(where)} LIMIT ?", params + [limit]).fetchall()
     hits = _append_reversed_twins(db, [_row_to_hit(r) for r in rows])
+    hits = _sample_master_links(db, hits)
     db.close()
+    return hits
+
+
+def _sample_master_links(db, hits):
+    """Cache Sample Master site links per sample SHA-256.
+
+    Their API resolves SHA-256; site URL carries SHA-1.
+    Cached in sample_master(sha256, site_url); '' = not found.
+    """
+    db.execute("CREATE TABLE IF NOT EXISTS sample_master "
+               "(sha256 TEXT PRIMARY KEY, site_url TEXT)")
+    import urllib.request
+    for h in hits:
+        row = db.execute(
+            "SELECT site_url FROM sample_master WHERE sha256=?",
+            (h["sha256"],)).fetchone()
+        if row is not None:
+            h["sample_master"] = row[0] or None
+            continue
+        url = ""
+        try:
+            req = urllib.request.Request(
+                "https://api.modsamplemaster.org/v1/samples/"
+                + h["sha256"],
+                headers={"User-Agent": "mod-sample-db"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            url = (data.get("urls") or {}).get("site") or ""
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                h["sample_master"] = None
+                continue
+            url = ""
+        except Exception:
+            h["sample_master"] = None
+            continue
+        db.execute("INSERT OR REPLACE INTO sample_master "
+                   "VALUES (?,?)", (h["sha256"], url))
+        h["sample_master"] = url or None
+    db.commit()
     return hits
 
 
@@ -3473,6 +3516,8 @@ def print_hits(hits, as_json=False):
             print(f"    labels: {h['labels']}")
         if h["wav_path"]:
             print(f"    wav: {h['wav_path']}")
+        if h.get("sample_master"):
+            print(f"    samplemaster: {h['sample_master']}")
 
 
 def main_search(argv):
