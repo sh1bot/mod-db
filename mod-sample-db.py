@@ -3472,7 +3472,14 @@ def _sample_master_links(db, hits):
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.load(resp)
             url = (data.get("urls") or {}).get("site") or ""
+            if not url:
+                h["sample_master"] = None
+                continue
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                print("samplemaster rate limited; "
+                      "remaining links skipped", file=sys.stderr)
+                break
             if e.code != 404:
                 h["sample_master"] = None
                 continue
@@ -3482,8 +3489,8 @@ def _sample_master_links(db, hits):
             continue
         db.execute("INSERT OR REPLACE INTO sample_master "
                    "VALUES (?,?)", (h["sha256"], url))
+        db.commit()
         h["sample_master"] = url or None
-    db.commit()
     return hits
 
 
