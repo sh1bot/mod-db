@@ -5263,8 +5263,11 @@ def classify_sweep(db, limit=0, force=False,
         rows = rows[:limit]
     cache = OrderedDict()
     done = skipped = 0
+    hits = {"speech": 0, "strong": 0}
     for (sha,) in progress(
             rows, lambda p: f"[{p.i}/{p.total}] sweep "
+                            f"speech={hits['speech']} "
+                            f"strong={hits['strong']} "
                             f"{p.percent:.0f}% {p.throughput:.1f}/s "
                             f"ETA {p.eta_mmss}"):
         extracted = _extract_sample_audio(db, sha, cache)
@@ -5287,6 +5290,10 @@ def classify_sweep(db, limit=0, force=False,
             skipped += 1
             continue
         consensus, peak, second, neigh = _sweep_features(curve)
+        if peak[0] >= 0.3:
+            hits["speech"] += 1
+        if peak[0] >= 0.5:
+            hits["strong"] += 1
         db.execute(
             "INSERT OR REPLACE INTO speech_sweep VALUES "
             "(?,?,?,?,?,?,?,?)",
