@@ -5298,7 +5298,8 @@ def _sweep_features(curve):
 
 
 def classify_sweep(db, limit=0, force=False,
-                   factors=SWEEP_FACTORS):
+                   factors=SWEEP_FACTORS,
+                   min_duration=0.5, max_duration=10.0):
     """PANNs rate sweep over phrase-length samples.
 
     Absolute factors relative to nominal rate; consensus
@@ -5322,12 +5323,12 @@ def classify_sweep(db, limit=0, force=False,
         "           WHERE s2.n_samples BETWEEN 4143 AND 82870 "
         "           GROUP BY o2.mod_sha) sc ON sc.ms=m.mod_sha "
         "WHERE s.n_samples BETWEEN "
-        "0.5*COALESCE(NULLIF(s.rate,0),8287) AND "
-        "10*COALESCE(NULLIF(s.rate,0),8287) "
+        "?*COALESCE(NULLIF(s.rate,0),8287) AND "
+        "?*COALESCE(NULLIF(s.rate,0),8287) "
         "AND s.n_samples <= 500000 "
         + ("" if force else "AND w.sample_sha IS NULL ")
         + "ORDER BY COALESCE(sc.score, 0) DESC, m.path, s.sha256",
-        ()
+        (min_duration, max_duration)
     ).fetchall()
     if limit:
         rows = rows[:limit]
@@ -5528,10 +5529,14 @@ def main_sweep(argv):
     ap.add_argument("--db", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--min-duration", type=float, default=0.5)
+    ap.add_argument("--max-duration", type=float, default=10.0)
     args = ap.parse_args(argv)
     db = connect_db(args.db)
-    done, skipped = classify_sweep(db, limit=args.limit,
-                                   force=args.force)
+    done, skipped = classify_sweep(
+        db, limit=args.limit, force=args.force,
+        min_duration=args.min_duration,
+        max_duration=args.max_duration)
     db.close()
     print(json.dumps({"done": done, "skipped": skipped}, indent=2))
     return 0
