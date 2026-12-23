@@ -1335,7 +1335,13 @@ def waveform_fingerprint(data, src_rate=NOMINAL_RATE, n_points=512):
     stretching shifts every frequency down.  Mean removal + L2
     normalisation make it gain-invariant; clipping only flattens peaks.
     """
-    x = _robust_normalise(_resample(data, src_rate, FPRINT_RATE))
+    try:
+        x = _robust_normalise(_resample(data, src_rate, FPRINT_RATE))
+    except ValueError:
+        # Over the resample limit: the fingerprint only needs
+        # n_points values, so interpolate the original directly
+        # rather than failing the scan on one huge sample.
+        x = _robust_normalise(np.asarray(data, dtype=np.float64))
     if len(x) < 2:
         return np.zeros(n_points, dtype=np.float32)
     idx = np.linspace(0, len(x) - 1, n_points)
@@ -2009,19 +2015,36 @@ def _to_unit_float(audio):
                    -1.0, 1.0)
 
 
+RESAMPLE_MAX_SECONDS = 300
+
+
 def _resample(audio, src_rate, dst_rate):
     """Linear-interpolation resample of a mono float array.
 
     Preserves the input dtype: np.interp always returns float64,
     and a float64 array fed to a float32 model raises
     "expected scalar type Double but found Float".
+
+    Refuses (ValueError) if the result would exceed
+    RESAMPLE_MAX_SECONDS.  The previous 60-second cap squeezed
+    the whole sample into 60 seconds instead, silently changing
+    the playback rate -- exactly the quantity the sweep/rescue
+    pipeline exists to measure -- so over-long sweep points were
+    recorded at rates the model never heard.  Callers print the
+    error and skip that sample or rate; nothing is silently
+    re-timed.
     """
     if not src_rate or src_rate <= 0:
         src_rate = NOMINAL_RATE
     if src_rate == dst_rate or len(audio) <= 1:
         return audio
     n_out = max(1, int(round(len(audio) * dst_rate / src_rate)))
-    n_out = min(n_out, 16000 * 60)
+    if n_out > dst_rate * RESAMPLE_MAX_SECONDS:
+        raise ValueError(
+            f"refusing to resample {len(audio)} samples at "
+            f"{src_rate:g} Hz to {dst_rate:g} Hz: "
+            f"{n_out / dst_rate:.1f}s exceeds the "
+            f"{RESAMPLE_MAX_SECONDS}s limit")
     return np.interp(np.linspace(0, len(audio) - 1, n_out),
                      np.arange(len(audio)), audio).astype(audio.dtype)
 
@@ -2901,14 +2924,24 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                           sample_name)
             print("\r" + _status(), end="", flush=True)
             t_m = time.time()
-            r = transcribe_audio(audio, rate, model_name=model_name,
-                                 beam_size=beam_size,
-                                 vad_filter=vad_filter,
-                                 temperature=temperature)
+            try:
+                r = transcribe_audio(audio, rate,
+                                     model_name=model_name,
+                                     beam_size=beam_size,
+                                     vad_filter=vad_filter,
+                                     temperature=temperature)
+            except ValueError as e:
+                print(f"  skip {sha[:16]}: transcribe refused: {e}",
+                      file=sys.stderr)
+                r = "refused"
             t_trans = time.time() - t_m
             model_times.append((t_trans, sha, audio_s))
             model_by_kind["transcribe"] += t_trans
-            if r is None:
+            if r == "refused":
+                if not need_c:
+                    skipped += 1
+                    continue
+            elif r is None:
                 print("transcribe unavailable: faster-whisper is not "
                       "installed (pip install faster-whisper)",
                       file=sys.stderr)
@@ -2919,10 +2952,11 @@ def _ai_pass(db, kind, limit=0, force=False, model_name="large-v3-turbo",
                     queue_wait_s, db_s, writer_wait_s,
                     n_samples=n_samples, model_by_kind=model_by_kind,
                     skip_t=skip_t, skip_c=skip_c)
-            jobs.append(("transcribe", sha, r))
-            did_any = True
-            if r["text"]:
-                text_count += 1
+            if r != "refused":
+                jobs.append(("transcribe", sha, r))
+                did_any = True
+                if r["text"]:
+                    text_count += 1
         if need_c:
             # Compact: full module/slot/name live in the marker
             # file; the line only needs the SHA to identify it.
@@ -4991,10 +5025,14 @@ def main_rate_sweep(argv):
         # stored, so it plays slower and lower; above 1 is faster
         # and higher.  transcribe_audio resamples from that
         # effective rate to 16 kHz.
-        res = transcribe_audio(audio, rate * f,
-                               beam_size=args.beam_size,
-                               vad_filter=args.vad,
-                               temperature=args.temperature)
+        try:
+            res = transcribe_audio(audio, rate * f,
+                                   beam_size=args.beam_size,
+                                   vad_filter=args.vad,
+                                   temperature=args.temperature)
+        except ValueError as e:
+            print(f"factor {f}: {e}", file=sys.stderr)
+            continue
         if res is None:
             print("faster-whisper is not installed", file=sys.stderr)
             return 1
@@ -5004,6 +5042,9 @@ def main_rate_sweep(argv):
                         "confidence": res["confidence"],
                         "language": res["language"]})
     db.close()
+    if not results:
+        print("every factor was refused", file=sys.stderr)
+        return 1
     # Lowest no_speech_prob wins; None (unknown) counts as worst.
     best = min(results,
                key=lambda r: (r["no_speech_prob"] is None,
@@ -5325,7 +5366,7 @@ def classify_sweep(db, limit=0, force=False,
         "WHERE s.n_samples BETWEEN "
         "?*COALESCE(NULLIF(s.rate,0),8287) AND "
         "?*COALESCE(NULLIF(s.rate,0),8287) "
-        "AND s.n_samples <= 500000 "
+        "AND s.n_samples <= 5000000 "
         + ("" if force else "AND w.sample_sha IS NULL ")
         + "ORDER BY COALESCE(sc.score, 0) DESC, m.path, s.sha256",
         (min_duration, max_duration)
@@ -5389,7 +5430,7 @@ def classify_sweep(db, limit=0, force=False,
         audio, rate = extracted
         if not rate or rate <= 0:
             rate = NOMINAL_RATE
-        if len(audio) > 500000:
+        if len(audio) > 5000000:
             skipped += 1
             continue
         if db_path:
@@ -5402,9 +5443,14 @@ def classify_sweep(db, limit=0, force=False,
         curve = []
         t = time.time()
         for factor in factors:
-            labels = _classify_panns_float(
-                x, max(1, int(rate * factor)),
-                include_speech=True)
+            try:
+                labels = _classify_panns_float(
+                    x, max(1, int(rate * factor)),
+                    include_speech=True)
+            except ValueError as e:
+                print(f"  sweep {sha[:16]} factor {factor}: {e}",
+                      file=sys.stderr)
+                continue
             if not labels:
                 curve = None
                 break
@@ -5479,19 +5525,26 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
         audio, rate = extracted
         if not rate or rate <= 0:
             rate = NOMINAL_RATE
-        if len(audio) > 500000:
+        if len(audio) > 5000000:
             skipped += 1
             continue
         centres = [peak_factor]
         if second_score and second_score >= 0.2 and second_factor:
             centres.append(second_factor)
         texts = []
+        refused = False
         for centre in centres:
             for mult in (0.84, 1.0, 1.19):
                 factor = centre * mult
-                result = transcribe_audio(
-                    audio, max(1, int(rate * factor)),
-                    temperature=temperature)
+                try:
+                    result = transcribe_audio(
+                        audio, max(1, int(rate * factor)),
+                        temperature=temperature)
+                except ValueError as e:
+                    print(f"  rescue {sha[:16]} factor "
+                          f"{factor:.3f}: {e}", file=sys.stderr)
+                    refused = True
+                    continue
                 if result and result["text"].strip():
                     texts.append((factor, result["text"].strip(),
                                   result["model"]))
@@ -5511,6 +5564,11 @@ def rescue_transcribe(db, limit=0, min_peak=0.3,
             attested += 1
             hits["attested"] += 1
             hits["last"] = f"@{best[1]:.2f}x {best[0]}"
+        elif refused:
+            # Not fully tested: leave no row, so a later run
+            # (or a chunked pass) can still pick it up.
+            skipped += 1
+            continue
         else:
             db.execute(
                 "INSERT OR REPLACE INTO rescue_transcripts "
@@ -5539,6 +5597,158 @@ def main_sweep(argv):
         max_duration=args.max_duration)
     db.close()
     print(json.dumps({"done": done, "skipped": skipped}, indent=2))
+    return 0
+
+
+def reset_capped_sweep(db, apply=False):
+    """Sweep/rescue rows tainted by the old 60s resample squeeze.
+
+    A sweep curve is affected if any factor point was capped:
+    duration / factor > 60 for the lowest factor (0.35), i.e.
+    duration at the stored rate over 21 seconds.  Rescue rows
+    for those samples were nominated by a tainted curve (and
+    may themselves have attested on identical squeezed audio),
+    so they go too.  Returns (sweep_rows, rescue_rows) counts;
+    deletes only with apply=True.  Re-run afterwards with:
+      classify-sweep --min-duration 21 --max-duration 100000
+      rescue
+    """
+    dur = ("s.n_samples * 1.0 / "
+           "COALESCE(NULLIF(s.rate, 0), 8287)")
+    sweep_n = db.execute(
+        "SELECT COUNT(*) FROM speech_sweep w "
+        "JOIN samples s ON s.sha256 = w.sample_sha "
+        f"WHERE {dur} > 21").fetchone()[0]
+    rescue_n = db.execute(
+        "SELECT COUNT(*) FROM rescue_transcripts r "
+        "JOIN samples s ON s.sha256 = r.sample_sha "
+        f"WHERE {dur} > 21").fetchone()[0]
+    if apply:
+        db.execute(
+            "DELETE FROM rescue_transcripts WHERE sample_sha IN "
+            "(SELECT s.sha256 FROM samples s "
+            f"WHERE {dur} > 21)")
+        db.execute(
+            "DELETE FROM speech_sweep WHERE sample_sha IN "
+            "(SELECT s.sha256 FROM samples s "
+            f"WHERE {dur} > 21)")
+        _commit_with_retry(db)
+    return sweep_n, rescue_n
+
+
+def main_reset_capped(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py reset-capped-sweep",
+        description="Delete speech_sweep/rescue_transcripts rows "
+                    "for samples over 21s at their stored rate, "
+                    "whose sweep curve included points squeezed "
+                    "by the old 60-second resample cap.  Dry-run "
+                    "unless --apply.  Afterwards re-run: "
+                    "classify-sweep --min-duration 21 "
+                    "--max-duration 100000, then rescue.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--apply", action="store_true")
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    sweep_n, rescue_n = reset_capped_sweep(db, apply=args.apply)
+    db.close()
+    verb = "deleted" if args.apply else "would delete"
+    print(f"{verb} {sweep_n} speech_sweep rows and "
+          f"{rescue_n} rescue_transcripts rows "
+          f"(samples over 21s at stored rate)")
+    if not args.apply:
+        print("dry-run: re-run with --apply to delete")
+    return 0
+
+
+def export_texts(db, out_dir, include_libxmp=False):
+    """Write three JSONL files keyed by sample sha256.
+
+    rescue-texts.jsonl: attested rescue text with its factor
+    and attestation count (empty marker rows omitted).
+    transcripts.jsonl: the original nominal-rate transcript
+    with its provenance.  sweep-results.jsonl: consensus
+    label, speech peak/second peak, neighbour mean and the
+    full per-factor curve.  One JSON object per line, so text
+    containing tabs or newlines needs no escaping scheme.
+    Returns {filename: row_count}.
+
+    By default only MOD-native samples are exported -- those
+    whose sha256 is over the raw signed 8-bit bytes, identified
+    by n_bytes == n_samples.  Samples that went through
+    libxmp/trackmod are hashed over quantised 16-bit values
+    (n_bytes == 2 * n_samples), which does not match the raw
+    form, so their sha256 is not comparable until a canonical
+    hash exists.  include_libxmp=True exports everything.
+    """
+    native = ("" if include_libxmp
+              else " AND s.n_bytes = s.n_samples")
+    os.makedirs(out_dir, exist_ok=True)
+    specs = [
+        ("rescue-texts.jsonl",
+         "SELECT r.sample_sha, r.text, r.factor, "
+         "r.attestations, r.model FROM rescue_transcripts r "
+         "JOIN samples s ON s.sha256 = r.sample_sha "
+         "WHERE r.text <> ''" + native +
+         " ORDER BY r.sample_sha",
+         ("sha256", "text", "factor", "attestations", "model")),
+        ("transcripts.jsonl",
+         "SELECT t.sample_sha, t.text, t.model, t.language, "
+         "t.confidence, t.no_speech_prob, t.vad, "
+         "t.temperature, t.beam_size FROM transcripts t "
+         "JOIN samples s ON s.sha256 = t.sample_sha "
+         "WHERE 1" + native + " ORDER BY t.sample_sha",
+         ("sha256", "text", "model", "language", "confidence",
+          "no_speech_prob", "vad", "temperature", "beam_size")),
+        ("sweep-results.jsonl",
+         "SELECT w.sample_sha, w.consensus_label, "
+         "w.peak_score, w.peak_factor, w.second_score, "
+         "w.second_factor, w.neighbour_mean, w.curve "
+         "FROM speech_sweep w "
+         "JOIN samples s ON s.sha256 = w.sample_sha "
+         "WHERE 1" + native + " ORDER BY w.sample_sha",
+         ("sha256", "consensus_label", "peak_score",
+          "peak_factor", "second_score", "second_factor",
+          "neighbour_mean", "curve")),
+    ]
+    counts = {}
+    for filename, sql, fields in specs:
+        path = os.path.join(out_dir, filename)
+        n = 0
+        with open(path, "w", encoding="utf-8") as f:
+            for row in db.execute(sql):
+                record = dict(zip(fields, row))
+                if filename == "sweep-results.jsonl":
+                    record["curve"] = json.loads(record["curve"])
+                f.write(json.dumps(record, ensure_ascii=False)
+                        + "\n")
+                n += 1
+        counts[filename] = n
+    return counts
+
+
+def main_export_texts(argv):
+    ap = argparse.ArgumentParser(
+        prog="mod-sample-db.py export-texts",
+        description="Write rescue-texts.jsonl, "
+                    "transcripts.jsonl and sweep-results.jsonl "
+                    "(one JSON object per line, keyed by "
+                    "sha256) into a directory.  MOD-native "
+                    "samples only (raw 8-bit sha256) unless "
+                    "--include-libxmp is given.")
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--out-dir", default=".")
+    ap.add_argument("--include-libxmp", action="store_true",
+                    help="also export libxmp/trackmod samples, "
+                         "whose sha256 is over quantised 16-bit "
+                         "values rather than the raw bytes")
+    args = ap.parse_args(argv)
+    db = connect_db(args.db)
+    counts = export_texts(db, args.out_dir,
+                          include_libxmp=args.include_libxmp)
+    db.close()
+    for filename, n in counts.items():
+        print(f"{os.path.join(args.out_dir, filename)}: {n} rows")
     return 0
 
 
@@ -5836,6 +6046,10 @@ def main(argv=None):
         return main_sweep(argv[1:])
     if argv and argv[0] == "rescue":
         return main_rescue(argv[1:])
+    if argv and argv[0] == "reset-capped-sweep":
+        return main_reset_capped(argv[1:])
+    if argv and argv[0] == "export-texts":
+        return main_export_texts(argv[1:])
     if argv and argv[0] == "repair":
         return main_repair(argv[1:])
     if argv and argv[0] == "backfill":

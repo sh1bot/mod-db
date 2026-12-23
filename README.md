@@ -555,9 +555,21 @@ python3 mod-sample-db.py classify --db mods.db --dominant-rate
 python3 mod-sample-db.py convert-fingerprints --db mods.db --vacuum
 python3 mod-sample-db.py classify-sweep --db mods.db
 python3 mod-sample-db.py rescue --db mods.db
+python3 mod-sample-db.py reset-capped-sweep --db mods.db [--apply]
+python3 mod-sample-db.py export-texts --db mods.db [--out-dir DIR]
 python3 mod-sample-db.py audit --db mods.db  # read-only reparse-and-compare
 python3 mod-sample-db.py both --db mods.db [--limit 50] [--force] [--classify-model pann|clap]
 ```
+
+**Resample limit:** resampling refuses (prints an error and
+skips that sample or rate) if the result would exceed five
+minutes, rather than squeezing the audio into a shorter span
+at a different rate than recorded. Sweep/rescue rows made
+under the old 60-second squeeze (samples over 21s at their
+stored rate) can be cleared with `reset-capped-sweep`
+(dry-run unless `--apply`), then re-run with
+`classify-sweep --min-duration 21 --max-duration 100000`
+followed by `rescue`.
 
 **Combined pass (`both`):** one walk over the pending samples,
 one extraction per sample, both models loaded at once (Whisper

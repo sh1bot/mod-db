@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for MOD pattern-period aggregation."""
 import importlib.util
+import json
 import os
 import hashlib
 import sqlite3
@@ -294,6 +295,95 @@ with tempfile.TemporaryDirectory() as td:
           attested == 1 and row[0] == "It began in Africa."
           and row[1] >= 2)
     db.close()
+
+# resample limit: five minutes, refuse rather than squeeze
+audio40 = msdb.np.zeros(40 * 8287, dtype=msdb.np.float32)
+out = msdb._resample(audio40, int(8287 * 0.35), 16000)
+check("40s at 0.35x resamples unsqueezed",
+      abs(len(out) - 40 / 0.35 * 16000) < 16000)
+try:
+    msdb._resample(msdb.np.zeros(400 * 8287, dtype=msdb.np.float32),
+                   8287, 16000)
+    refused = False
+except ValueError:
+    refused = True
+check("over five minutes refused", refused)
+check("fingerprint survives huge sample",
+      len(msdb.waveform_fingerprint(
+          msdb.np.random.default_rng(1).normal(size=400 * 8287),
+          src_rate=8287)) == 512)
+
+# reset-capped-sweep: only over-21s sweep/rescue rows go
+with tempfile.TemporaryDirectory() as td:
+    db = msdb.connect_db(os.path.join(td, "mods.db"))
+    for sha, n in (("a" * 64, 20 * 8287), ("b" * 64, 40 * 8287)):
+        db.execute(
+            "INSERT INTO samples (sha256, waveform_fp, n_bytes, "
+            "n_samples, loop_start, loop_len, wav_path, rate, "
+            "reversed_sha256) VALUES (?,?,?,?,?,?,?,?,?)",
+            (sha, bytes(512), n, n, 0, 0, None, 8287, None))
+        db.execute("INSERT INTO speech_sweep VALUES "
+                   "(?,?,?,?,?,?,?,?)",
+                   (sha, "Speech", 0.8, 0.35, 0.0, None, 0.0, "[]"))
+        db.execute("INSERT INTO rescue_transcripts VALUES "
+                   "(?,?,?,?,?)", (sha, "words", 0.35, 3, "stub"))
+    db.commit()
+    counts = msdb.reset_capped_sweep(db)
+    left = db.execute("SELECT COUNT(*) FROM speech_sweep").fetchone()[0]
+    check("reset dry-run counts, deletes nothing",
+          counts == (1, 1) and left == 2)
+    counts = msdb.reset_capped_sweep(db, apply=True)
+    left = (db.execute("SELECT COUNT(*) FROM speech_sweep").fetchone()[0],
+            db.execute("SELECT COUNT(*) FROM rescue_transcripts")
+            .fetchone()[0])
+    check("reset apply deletes only capped rows",
+          counts == (1, 1) and left == (1, 1))
+    db.close()
+
+# export-texts: three JSONL files keyed by sha256
+with tempfile.TemporaryDirectory() as td:
+    db = msdb.connect_db(os.path.join(td, "mods.db"))
+    sha = "c" * 64
+    for sample_sha, n_bytes in ((sha, 1000), ("d" * 64, 2000)):
+        db.execute(
+            "INSERT INTO samples (sha256, waveform_fp, n_bytes, "
+            "n_samples, loop_start, loop_len, wav_path, rate, "
+            "reversed_sha256) VALUES (?,?,?,?,?,?,?,?,?)",
+            (sample_sha, bytes(512), n_bytes, 1000, 0, 0, None,
+             8287, None))
+    db.execute("INSERT INTO rescue_transcripts VALUES (?,?,?,?,?)",
+               (sha, "alive in here", 2.352, 4, "stub"))
+    db.execute("INSERT INTO rescue_transcripts VALUES (?,?,?,?,?)",
+               ("d" * 64, "", 1.0, 0, None))
+    db.execute("INSERT INTO transcripts VALUES "
+               "(?,?,?,?,?,?,?,?,?)",
+               (sha, "stub", "en", "original words", 0.9, 0.0,
+                0, 0.0, 5))
+    db.execute("INSERT INTO transcripts VALUES "
+               "(?,?,?,?,?,?,?,?,?)",
+               ("d" * 64, "stub", "en", "libxmp words", 0.9, 0.0,
+                0, 0.0, 5))
+    db.execute("INSERT INTO speech_sweep VALUES (?,?,?,?,?,?,?,?)",
+               (sha, "Speech", 0.8, 0.71, 0.5, 2.0, 0.6,
+                json.dumps([[0.71, "Speech", 0.8]])))
+    db.commit()
+    counts = msdb.export_texts(db, td)
+    db.close()
+    rescue = [json.loads(line) for line in
+              open(os.path.join(td, "rescue-texts.jsonl"))]
+    transcripts = [json.loads(line) for line in
+                   open(os.path.join(td, "transcripts.jsonl"))]
+    sweep = [json.loads(line) for line in
+             open(os.path.join(td, "sweep-results.jsonl"))]
+    check("export-texts writes three keyed files",
+          counts == {"rescue-texts.jsonl": 1,
+                     "transcripts.jsonl": 1,
+                     "sweep-results.jsonl": 1}
+          and rescue[0]["sha256"] == sha
+          and rescue[0]["text"] == "alive in here"
+          and transcripts[0]["text"] == "original words"
+          and sweep[0]["consensus_label"] == "Speech"
+          and sweep[0]["curve"] == [[0.71, "Speech", 0.8]])
 
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
