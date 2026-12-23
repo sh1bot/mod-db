@@ -5664,8 +5664,10 @@ def main_reset_capped(argv):
 def export_texts(db, out_dir, include_libxmp=False):
     """Write three JSONL files keyed by sample sha256.
 
-    rescue-texts.jsonl: attested rescue text with its factor
-    and attestation count (empty marker rows omitted).
+    rescue-texts.jsonl: attested rescue text with the
+    effective sample rate (Hz) at which it attested and its
+    attestation count (empty marker rows omitted).  Rates are
+    emitted rather than rate factors: factor x stored rate.
     transcripts.jsonl: the original nominal-rate transcript
     with its provenance.  sweep-results.jsonl: consensus
     label, speech peak/second peak, neighbour mean and the
@@ -5690,12 +5692,13 @@ def export_texts(db, out_dir, include_libxmp=False):
     os.makedirs(out_dir, exist_ok=True)
     specs = [
         ("rescue-texts.jsonl",
-         "SELECT r.sample_sha, r.text, r.factor, "
+         "SELECT r.sample_sha, r.text, "
+         "r.factor * COALESCE(NULLIF(s.rate, 0), 8287), "
          "r.attestations, r.model FROM rescue_transcripts r "
          "JOIN samples s ON s.sha256 = r.sample_sha "
          "WHERE r.text <> ''" + native +
          " ORDER BY r.sample_sha",
-         ("sha256", "text", "factor", "attestations", "model")),
+         ("sha256", "text", "rate", "attestations", "model")),
         ("transcripts.jsonl",
          "SELECT t.sample_sha, t.text, t.model, t.language, "
          "t.confidence, t.no_speech_prob, t.vad, "
@@ -5706,14 +5709,18 @@ def export_texts(db, out_dir, include_libxmp=False):
           "no_speech_prob", "vad", "temperature", "beam_size")),
         ("sweep-results.jsonl",
          "SELECT w.sample_sha, w.consensus_label, "
-         "w.peak_score, w.peak_factor, w.second_score, "
-         "w.second_factor, w.neighbour_mean, w.curve "
+         "w.peak_score, "
+         "w.peak_factor * COALESCE(NULLIF(s.rate, 0), 8287), "
+         "w.second_score, "
+         "w.second_factor * COALESCE(NULLIF(s.rate, 0), 8287), "
+         "w.neighbour_mean, w.curve, "
+         "COALESCE(NULLIF(s.rate, 0), 8287) "
          "FROM speech_sweep w "
          "JOIN samples s ON s.sha256 = w.sample_sha "
          "WHERE 1" + native + " ORDER BY w.sample_sha",
          ("sha256", "consensus_label", "peak_score",
-          "peak_factor", "second_score", "second_factor",
-          "neighbour_mean", "curve")),
+          "peak_rate", "second_score", "second_rate",
+          "neighbour_mean", "curve", "_stored_rate")),
     ]
     counts = {}
     for filename, sql, fields in specs:
@@ -5723,7 +5730,11 @@ def export_texts(db, out_dir, include_libxmp=False):
             for row in db.execute(sql):
                 record = dict(zip(fields, row))
                 if filename == "sweep-results.jsonl":
-                    record["curve"] = json.loads(record["curve"])
+                    stored = record.pop("_stored_rate")
+                    record["curve"] = [
+                        [factor * stored, label, score]
+                        for factor, label, score
+                        in json.loads(record["curve"])]
                 f.write(json.dumps(record, ensure_ascii=False)
                         + "\n")
                 n += 1

@@ -389,7 +389,14 @@ with tempfile.TemporaryDirectory() as td:
               == {"alive in here", "trimmed native words"}
           and transcripts[0]["text"] == "original words"
           and sweep[0]["consensus_label"] == "Speech"
-          and sweep[0]["curve"] == [[0.71, "Speech", 0.8]])
+          and abs(sweep[0]["peak_rate"] - 0.71 * 8287) < 1
+          and len(sweep[0]["curve"]) == 1
+          and abs(sweep[0]["curve"][0][0] - 0.71 * 8287) < 1
+          and sweep[0]["curve"][0][1:] == ["Speech", 0.8]
+          and all(abs(r["rate"] - f * 8287) < 1
+                  for r, f in zip(
+                      sorted(rescue, key=lambda r: r["text"]),
+                      (2.352, 1.0))))
 
 print(f"{passed}/{passed + failed} checks passed")
 sys.exit(1 if failed else 0)
