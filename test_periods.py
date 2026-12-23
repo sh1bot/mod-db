@@ -344,13 +344,18 @@ with tempfile.TemporaryDirectory() as td:
 with tempfile.TemporaryDirectory() as td:
     db = msdb.connect_db(os.path.join(td, "mods.db"))
     sha = "c" * 64
-    for sample_sha, n_bytes in ((sha, 1000), ("d" * 64, 2000)):
+    for sample_sha, n_bytes in ((sha, 1000), ("d" * 64, 2000),
+                                ("e" * 64, 1000)):
         db.execute(
             "INSERT INTO samples (sha256, waveform_fp, n_bytes, "
             "n_samples, loop_start, loop_len, wav_path, rate, "
             "reversed_sha256) VALUES (?,?,?,?,?,?,?,?,?)",
             (sample_sha, bytes(512), n_bytes, 1000, 0, 0, None,
              8287, None))
+    db.execute("UPDATE samples SET n_samples=600 "
+               "WHERE sha256=?", ("e" * 64,))
+    db.execute("INSERT INTO rescue_transcripts VALUES (?,?,?,?,?)",
+               ("e" * 64, "trimmed native words", 1.0, 3, "stub"))
     db.execute("INSERT INTO rescue_transcripts VALUES (?,?,?,?,?)",
                (sha, "alive in here", 2.352, 4, "stub"))
     db.execute("INSERT INTO rescue_transcripts VALUES (?,?,?,?,?)",
@@ -376,11 +381,12 @@ with tempfile.TemporaryDirectory() as td:
     sweep = [json.loads(line) for line in
              open(os.path.join(td, "sweep-results.jsonl"))]
     check("export-texts writes three keyed files",
-          counts == {"rescue-texts.jsonl": 1,
+          counts == {"rescue-texts.jsonl": 2,
                      "transcripts.jsonl": 1,
                      "sweep-results.jsonl": 1}
-          and rescue[0]["sha256"] == sha
-          and rescue[0]["text"] == "alive in here"
+          and {r["sha256"] for r in rescue} == {sha, "e" * 64}
+          and {r["text"] for r in rescue}
+              == {"alive in here", "trimmed native words"}
           and transcripts[0]["text"] == "original words"
           and sweep[0]["consensus_label"] == "Speech"
           and sweep[0]["curve"] == [[0.71, "Speech", 0.8]])

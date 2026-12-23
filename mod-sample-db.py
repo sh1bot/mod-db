@@ -5674,15 +5674,19 @@ def export_texts(db, out_dir, include_libxmp=False):
     Returns {filename: row_count}.
 
     By default only MOD-native samples are exported -- those
-    whose sha256 is over the raw signed 8-bit bytes, identified
-    by n_bytes == n_samples.  Samples that went through
-    libxmp/trackmod are hashed over quantised 16-bit values
-    (n_bytes == 2 * n_samples), which does not match the raw
-    form, so their sha256 is not comparable until a canonical
-    hash exists.  include_libxmp=True exports everything.
+    whose sha256 is over the raw signed 8-bit bytes.  They are
+    identified by n_bytes < 2 * n_samples: a libxmp/trackmod
+    sample is hashed over quantised 16-bit values, so its
+    n_bytes is at least twice n_samples (loop trimming only
+    shrinks n_samples), while a native sample's n_bytes is
+    the raw length, which exceeds n_samples only by whatever
+    the loop trimmed.  A native sample trimmed to under half
+    its data is indistinguishable and stays excluded, rather
+    than risk a non-canonical hash.  include_libxmp=True
+    exports everything.
     """
     native = ("" if include_libxmp
-              else " AND s.n_bytes = s.n_samples")
+              else " AND s.n_bytes < 2 * s.n_samples")
     os.makedirs(out_dir, exist_ok=True)
     specs = [
         ("rescue-texts.jsonl",
