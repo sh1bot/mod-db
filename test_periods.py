@@ -390,9 +390,12 @@ with tempfile.TemporaryDirectory() as td:
           and transcripts[0]["text"] == "original words"
           and sweep[0]["consensus_label"] == "Speech"
           and abs(sweep[0]["peak_rate"] - 0.71 * 8287) < 1
+          and sweep[0]["consensus_count"] == 1
+          and sweep[0]["rates_swept"] == 1
           and len(sweep[0]["curve"]) == 1
-          and abs(sweep[0]["curve"][0][0] - 0.71 * 8287) < 1
-          and sweep[0]["curve"][0][1:] == ["Speech", 0.8]
+          and abs(sweep[0]["curve"][0]["rate"] - 0.71 * 8287) < 1
+          and sweep[0]["curve"][0]["label"] == "Speech"
+          and sweep[0]["curve"][0]["speech_score"] == 0.8
           and all(abs(r["rate"] - f * 8287) < 1
                   for r, f in zip(
                       sorted(rescue, key=lambda r: r["text"]),

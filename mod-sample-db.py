@@ -5731,10 +5731,21 @@ def export_texts(db, out_dir, include_libxmp=False):
                 record = dict(zip(fields, row))
                 if filename == "sweep-results.jsonl":
                     stored = record.pop("_stored_rate")
+                    curve = json.loads(record["curve"])
+                    # Agreement strength: a consensus label that
+                    # won every rate and one that won two of
+                    # seven must not look identical.  The curve
+                    # score is the speech score at that rate,
+                    # not confidence in the label beside it, so
+                    # name it speech_score.
+                    record["consensus_count"] = sum(
+                        1 for _f, label, _s in curve
+                        if label == record["consensus_label"])
+                    record["rates_swept"] = len(curve)
                     record["curve"] = [
-                        [factor * stored, label, score]
-                        for factor, label, score
-                        in json.loads(record["curve"])]
+                        {"rate": factor * stored, "label": label,
+                         "speech_score": score}
+                        for factor, label, score in curve]
                 f.write(json.dumps(record, ensure_ascii=False)
                         + "\n")
                 n += 1
